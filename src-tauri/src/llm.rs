@@ -7,6 +7,7 @@ use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use std::num::NonZeroU32;
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
@@ -49,12 +50,13 @@ fn backend() -> Result<&'static LlamaBackend, String> {
 
 /// Caches recently used LLMs so switching between them is instant — the
 /// cleanup model, the meeting summary model and the assistant model can all
-/// differ, and during a meeting they take turns. How many stay resident
-/// depends on memory (see `model_capacity`).
+/// differ, and during a meeting they take turns. They stay resident while they
+/// fit in the GPU's memory budget (see `make_room`): going over it makes macOS
+/// swap, and every token then crawls.
 #[derive(Default)]
 pub struct LlmState {
     /// Loaded models, least recently used first.
-    loaded: Mutex<Vec<(String, Arc<LlamaModel>)>>,
+    loaded: Mutex<Vec<(String, Arc<Model>)>>,
     /// Cleanup's long-lived context. Every take's prompt opens with the same
     /// ~1.1k tokens (instructions, style samples, examples); keeping them
     /// processed saves ~0.6 s per take.
@@ -69,8 +71,81 @@ pub struct LlmState {
 struct CachedContext {
     // Declared before `model` so it drops first: it borrows the model.
     ctx: LlamaContext<'static>,
-    model: Arc<LlamaModel>,
+    model: Arc<Model>,
     tokens: Vec<LlamaToken>,
+}
+
+/// A loaded model and what its contexts cost in GPU memory.
+struct Model {
+    llama: LlamaModel,
+    ctx_cost: CtxCost,
+}
+
+impl Deref for Model {
+    type Target = LlamaModel;
+    fn deref(&self) -> &LlamaModel {
+        &self.llama
+    }
+}
+
+/// GPU memory of an `n_ctx`-token context: `fixed + per_token × n_ctx`.
+/// Measured, because sliding-window and hybrid layers put metadata-based
+/// estimates off by 2× (Gemma 4 12B: 0.35 MB per token, plus 0.6 GB).
+#[derive(Clone, Copy, Debug)]
+struct CtxCost {
+    fixed: u64,
+    per_token: u64,
+}
+
+impl CtxCost {
+    fn bytes(&self, n_ctx: usize) -> u64 {
+        self.fixed + self.per_token * n_ctx as u64
+    }
+}
+
+/// GPU memory kept free beyond what a model or context needs, for llama.cpp's
+/// and the speech models' working buffers.
+const GPU_HEADROOM: u64 = 1_000_000_000;
+
+/// The GPU's memory budget and how much of it is unallocated, process-wide —
+/// on Metal, `recommendedMaxWorkingSetSize` less `currentAllocatedSize`, so the
+/// speech models count too. `(0, 0)` when unknown.
+fn gpu_memory() -> (u64, u64) {
+    use llama_cpp_2::LlamaBackendDeviceType::{Gpu, IntegratedGpu};
+    let devices = llama_cpp_2::list_llama_ggml_backend_devices();
+    devices
+        .iter()
+        .find(|d| matches!(d.device_type, Gpu | IntegratedGpu))
+        .or(devices.first())
+        .map_or((0, 0), |d| (d.memory_total as u64, d.memory_free as u64))
+}
+
+fn fits_on_gpu(bytes: u64) -> bool {
+    let (total, free) = gpu_memory();
+    total == 0 || free >= bytes + GPU_HEADROOM
+}
+
+/// Measure `model`'s context cost. Past ~2k tokens it is linear (sliding
+/// windows stop growing), so two sizes give both terms.
+fn measure_ctx_cost(backend: &LlamaBackend, model: &LlamaModel) -> Result<CtxCost, String> {
+    const SMALL: u64 = 2048;
+    const LARGE: u64 = 4096;
+    let used = |n_ctx: u64| {
+        let before = gpu_memory().1;
+        let params = LlamaContextParams::default().with_n_ctx(NonZeroU32::new(n_ctx as u32));
+        let ctx = model
+            .new_context(backend, params)
+            .map_err(|e| format!("failed to create LLM context: {e}"))?;
+        let used = before.saturating_sub(gpu_memory().1);
+        drop(ctx);
+        Ok::<_, String>(used)
+    };
+    let small = used(SMALL)?;
+    let per_token = used(LARGE)?.saturating_sub(small) / (LARGE - SMALL);
+    Ok(CtxCost {
+        fixed: small.saturating_sub(per_token * SMALL),
+        per_token,
+    })
 }
 
 // The context is only ever used by whoever holds the slot's mutex.
@@ -83,29 +158,15 @@ pub enum Slot {
     Qa,
 }
 
-/// Physical memory in GB (0 when unknown).
-pub fn memory_gb() -> u64 {
-    static MEM: OnceLock<u64> = OnceLock::new();
-    *MEM.get_or_init(|| {
-        std::process::Command::new("sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(|b| b / 1_073_741_824)
-            .unwrap_or(0)
-    })
-}
-
-/// Models kept resident at once: generous on big machines, careful on 8-16 GB.
-fn model_capacity() -> usize {
-    match memory_gb() {
-        0..=20 => 1,
-        21..=40 => 2,
-        41..=80 => 3,
-        _ => 4,
+/// The longest context `model` could hold with the GPU budget otherwise to
+/// itself; `None` when the budget is unknown.
+fn ctx_fit(model: &Model) -> Option<usize> {
+    let (total, _) = gpu_memory();
+    if total == 0 {
+        return None;
     }
+    let room = total.saturating_sub(model.size() + GPU_HEADROOM + model.ctx_cost.fixed);
+    Some((room / model.ctx_cost.per_token.max(1)) as usize)
 }
 
 impl LlmState {
@@ -124,7 +185,7 @@ impl LlmState {
         }
     }
 
-    fn model_for(&self, model_path: &Path) -> Result<Arc<LlamaModel>, String> {
+    fn model_for(&self, model_path: &Path) -> Result<Arc<Model>, String> {
         let key = model_path.to_string_lossy().to_string();
         let mut loaded = self.loaded.lock().unwrap();
         if let Some(i) = loaded.iter().position(|(p, _)| *p == key) {
@@ -133,25 +194,51 @@ impl LlmState {
             loaded.push(entry);
             return Ok(model);
         }
-        // Make room first, so the old weights are freed before the new load.
-        while loaded.len() >= model_capacity() {
-            let (_, evicted) = loaded.remove(0);
-            for slot in [&self.cleanup, &self.qa] {
-                let mut c = slot.lock().unwrap();
-                if c.as_ref().is_some_and(|c| Arc::ptr_eq(&c.model, &evicted)) {
-                    *c = None;
-                }
-            }
-        }
         let backend = backend()?;
+        // Free the old weights before loading the new ones.
+        let weights = std::fs::metadata(model_path).map_or(0, |m| m.len());
+        self.make_room(&mut loaded, weights, None);
         // Offload everything to the GPU where one exists (Metal on macOS);
         // harmless on CPU-only builds.
         let params = LlamaModelParams::default().with_n_gpu_layers(1_000_000);
-        let model = LlamaModel::load_from_file(backend, model_path, &params)
+        let llama = LlamaModel::load_from_file(backend, model_path, &params)
             .map_err(|e| format!("failed to load LLM: {e}"))?;
-        let model = Arc::new(model);
+        let ctx_cost = measure_ctx_cost(backend, &llama)?;
+        let model = Arc::new(Model { llama, ctx_cost });
         loaded.push((key, model.clone()));
         Ok(model)
+    }
+
+    /// Free what isn't `keep`'s until `need` more bytes fit in the GPU budget:
+    /// other models' contexts, then least recently used models, then `keep`'s
+    /// contexts. A slot someone is using is skipped (its holder may be the
+    /// caller), as is a model a running prompt still holds.
+    fn make_room(&self, loaded: &mut Vec<(String, Arc<Model>)>, need: u64, keep: Option<&Arc<Model>>) {
+        if fits_on_gpu(need) {
+            return;
+        }
+        let is_keep = |m: &Arc<Model>| keep.is_some_and(|k| Arc::ptr_eq(k, m));
+        let drop_contexts = |of_keep: bool| {
+            for slot in [&self.cleanup, &self.qa] {
+                if let Ok(mut c) = slot.try_lock() {
+                    if c.as_ref().is_some_and(|c| is_keep(&c.model) == of_keep) {
+                        *c = None;
+                    }
+                }
+            }
+        };
+        drop_contexts(false);
+        while !fits_on_gpu(need) {
+            let Some(i) = loaded.iter().position(|(_, m)| !is_keep(m)) else { break };
+            let (path, _) = loaded.remove(i);
+            eprintln!("[llm] unloaded {path} to make room on the GPU");
+        }
+        if !fits_on_gpu(need) {
+            drop_contexts(true);
+        }
+        if !fits_on_gpu(need) {
+            eprintln!("[llm] {:.1} GB won't fit in the GPU's memory budget; macOS will swap", need as f64 / 1e9);
+        }
     }
 }
 
@@ -595,12 +682,22 @@ fn tokenize(model: &LlamaModel, prompt: &str) -> Result<Vec<LlamaToken>, String>
 }
 
 /// Largest context the Q&A slot keeps resident; its KV cache scales with it.
-fn qa_ctx_max() -> usize {
-    match memory_gb() {
-        0..=20 => 16_384,
-        21..=40 => 32_768,
-        _ => 65_536,
-    }
+fn qa_ctx_max(model: &Model) -> usize {
+    ctx_fit(model).map_or(16_384, |fit| fit.min(65_536))
+}
+
+/// Create an `n_ctx`-token context, first freeing what it needs on the GPU.
+fn new_context<'m>(
+    state: &LlmState,
+    backend: &LlamaBackend,
+    model: &'m Arc<Model>,
+    n_ctx: usize,
+) -> Result<LlamaContext<'m>, String> {
+    state.make_room(&mut state.loaded.lock().unwrap(), model.ctx_cost.bytes(n_ctx), Some(model));
+    let params = LlamaContextParams::default().with_n_ctx(NonZeroU32::new(n_ctx as u32));
+    model
+        .new_context(backend, params)
+        .map_err(|e| format!("failed to create LLM context: {e}"))
 }
 
 /// Run `f` on a context whose KV cache holds `tokens`, with the batch that
@@ -611,7 +708,7 @@ fn with_prompt<R>(
     state: &LlmState,
     slot: Slot,
     backend: &LlamaBackend,
-    model: &Arc<LlamaModel>,
+    model: &Arc<Model>,
     tokens: &[LlamaToken],
     reply_tokens: usize,
     f: impl FnOnce(&mut LlamaContext<'_>, &mut LlamaBatch<'_>) -> Result<R, String>,
@@ -622,16 +719,10 @@ fn with_prompt<R>(
     let n_ctx = (tokens.len() + reply_tokens + 16).max(2048);
     let max = match slot {
         Slot::Cleanup => CACHED_CTX_MAX,
-        Slot::Qa => qa_ctx_max(),
-    };
-    let new_context = |n_ctx: usize| {
-        let params = LlamaContextParams::default().with_n_ctx(NonZeroU32::new(n_ctx as u32));
-        model
-            .new_context(backend, params)
-            .map_err(|e| format!("failed to create LLM context: {e}"))
+        Slot::Qa => qa_ctx_max(model),
     };
     if n_ctx > max {
-        let mut ctx = new_context(n_ctx)?;
+        let mut ctx = new_context(state, backend, model, n_ctx)?;
         let mut batch = ingest(&mut ctx, tokens, 0)?;
         return f(&mut ctx, &mut batch);
     }
@@ -644,7 +735,7 @@ fn with_prompt<R>(
         *cache = None; // free the old KV cache before allocating the next
         // Headroom, so a slightly longer prompt (another style, a longer take)
         // doesn't force a new context and lose the cache.
-        let ctx = new_context(n_ctx.next_multiple_of(2048).min(max))?;
+        let ctx = new_context(state, backend, model, n_ctx.next_multiple_of(2048).min(max))?;
         // SAFETY: the context borrows the model inside the `Arc` stored beside
         // it, which is dropped after it (field order) and never moves.
         let ctx = unsafe { std::mem::transmute::<LlamaContext<'_>, LlamaContext<'static>>(ctx) };
@@ -860,17 +951,12 @@ pub fn count_text_tokens(state: &LlmState, model_path: &Path, text: &str) -> Res
 }
 
 /// The longest prompt worth sending this model: what it was trained on, capped
-/// by what this machine's memory comfortably holds, minus room for a reply.
+/// by what fits in GPU memory beside the model, minus room for a reply.
 pub fn prompt_budget(state: &LlmState, model_path: &Path) -> Result<usize, String> {
     let model = state.model_for(model_path)?;
     let trained = model.n_ctx_train() as usize;
     let trained = if trained == 0 { 8192 } else { trained };
-    let memory = match memory_gb() {
-        0..=12 => 12_000,
-        13..=20 => 24_000,
-        21..=40 => 48_000,
-        _ => 96_000,
-    };
+    let memory = ctx_fit(&model).map_or(12_000, |fit| fit.min(96_000));
     Ok(trained.min(memory).saturating_sub(MAX_NEW_TOKENS + 256))
 }
 
@@ -897,11 +983,8 @@ pub fn chat(
     match slot {
         Some(slot) => with_prompt(state, slot, backend, &model, &tokens, gen.max_tokens, run),
         None => {
-            let params = LlamaContextParams::default()
-                .with_n_ctx(NonZeroU32::new((tokens.len() + gen.max_tokens + 16).max(2048) as u32));
-            let mut ctx = model
-                .new_context(backend, params)
-                .map_err(|e| format!("failed to create LLM context: {e}"))?;
+            let n_ctx = (tokens.len() + gen.max_tokens + 16).max(2048);
+            let mut ctx = new_context(state, backend, &model, n_ctx)?;
             let mut batch = ingest(&mut ctx, &tokens, 0)?;
             run(&mut ctx, &mut batch)
         }
@@ -1094,6 +1177,26 @@ mod tests {
                 style.map(|s| &s.name)
             );
             assert_eq!(cached, fresh);
+        }
+    }
+
+    /// The cost measured at load must predict a real context's GPU memory, or
+    /// `make_room` frees too little and macOS swaps.
+    /// Needs a real model: `LLM_MODEL=/path/to.gguf cargo test --release -- --ignored`
+    #[test]
+    #[ignore]
+    fn measured_context_cost_predicts_allocation() {
+        let path = std::path::PathBuf::from(std::env::var("LLM_MODEL").expect("set LLM_MODEL"));
+        let state = LlmState::default();
+        let backend = backend().unwrap();
+        let model = state.model_for(&path).unwrap();
+        for n_ctx in [8192, 16_384] {
+            let before = gpu_memory().1;
+            let params = LlamaContextParams::default().with_n_ctx(NonZeroU32::new(n_ctx as u32));
+            let _ctx = model.new_context(backend, params).unwrap();
+            let used = before - gpu_memory().1;
+            let predicted = model.ctx_cost.bytes(n_ctx);
+            assert!(used.abs_diff(predicted) < used / 20, "{n_ctx} tokens: used {used}, predicted {predicted}");
         }
     }
 }
