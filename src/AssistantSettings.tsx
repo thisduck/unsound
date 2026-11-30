@@ -294,7 +294,7 @@ function ModelSection({
 }
 
 /// Local models that fill structured drafts reliably, best first.
-const RECOMMENDED = ["gemma-4-26b-a4b", "qwen3.6-35b-a3b", "gpt-oss-20b", "gemma-4-12b", "gemma-4-e4b"];
+const RECOMMENDED = ["gemma-4-26b-a4b", "inkling-2-mini", "qwen3.6-35b-a3b", "gpt-oss-20b", "gemma-4-12b", "gemma-4-e4b"];
 
 /// Starting points for common tools; the user fills in their own rules.
 const TEMPLATES: Omit<ToolGuide, "id" | "enabled">[] = [

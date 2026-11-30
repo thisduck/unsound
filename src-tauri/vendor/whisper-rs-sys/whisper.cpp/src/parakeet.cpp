@@ -1444,6 +1444,11 @@ static bool parakeet_model_load(struct parakeet_model_loader * loader, parakeet_
                   return false;
             }
 
+            if (ttype < 0 || ttype >= GGML_TYPE_COUNT) {
+                PARAKEET_LOG_ERROR("%s: invalid ttype %d in model file (expected 0 <= ttype < %d)\n", __func__, ttype, GGML_TYPE_COUNT);
+                return false;
+            }
+
             int32_t nelements = 1;
             int32_t ne[4] = { 1, 1, 1, 1 };
             for (int i = 0; i < n_dims; ++i) {
@@ -1850,7 +1855,7 @@ static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx,
                     size_t offset = rel_pos_scores->nb[0] * (center+1);
 
                     rel_pos_scores = ggml_view_3d(ctx0, rel_pos_scores,
-                                                  n_frame, pos_window, n_head_cur,
+                                                  n_frame, n_frame, n_head_cur,
                                                   (pos_window) * 4,
                                                   rel_pos_scores->nb[2],
                                                   offset);

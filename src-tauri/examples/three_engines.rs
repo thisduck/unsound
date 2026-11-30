@@ -17,7 +17,7 @@ use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaModel};
+use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use std::io::BufRead;
 use std::num::NonZeroU32;
@@ -30,7 +30,7 @@ fn generate(backend: &LlamaBackend, model: &LlamaModel, user: &str) -> String {
         .ok()
         .and_then(|t| model.apply_chat_template(&t, &msgs, true).ok())
         .unwrap_or_else(|| format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"));
-    let toks = model.str_to_token(&prompt, AddBos::Always).unwrap();
+    let toks = model.vocab().tokenize(prompt.as_bytes(), true, true);
     let params = LlamaContextParams::default().with_n_ctx(NonZeroU32::new(2048));
     let mut ctx = model.new_context(backend, params).unwrap();
     let mut batch = LlamaBatch::new(2048, 1);
@@ -43,10 +43,10 @@ fn generate(backend: &LlamaBackend, model: &LlamaModel, user: &str) -> String {
     let mut out = Vec::new();
     for _ in 0..64 {
         let tok = sampler.sample(&ctx, batch.n_tokens() - 1);
-        if model.is_eog_token(tok) {
+        if model.vocab().is_eog(tok) {
             break;
         }
-        out.extend(model.token_to_piece_bytes(tok, 128, true, None).unwrap());
+        out.extend(model.vocab().token_to_piece(tok, true, None));
         batch.clear();
         batch.add(tok, n, &[0], true).unwrap();
         n += 1;

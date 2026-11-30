@@ -446,6 +446,16 @@ pub(crate) fn builtin_registry() -> Vec<ModelInfo> {
             false,
         ),
         m(
+            "inkling-2-mini",
+            "Inkling 2 Mini (IQ4_NL)",
+            ModelKind::Llm,
+            "https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-IQ4_NL.gguf",
+            17628 * MB,
+            "Thinking Machines' agentic model for 32GB+ Macs: mixture-of-experts (5.4B active), strong at tool use and coding. 1M context.",
+            "English-first, general multilingual",
+            false,
+        ),
+        m(
             "qwen3.6-35b-a3b",
             "Qwen3.6 35B-A3B Instruct (Q4_K_M)",
             ModelKind::Llm,

@@ -21,8 +21,13 @@ keeps one ggml:
    that upstream ggml lacks, and in a shared ggml it would filter llama.cpp's
    backends too. The only loss is the allowed-backend mask (env/API).
 
-transcribe.cpp 0.4.2 vendors ggml 0.26.0 plus four patches; llama-cpp-sys-2
-0.1.157 ships ggml 0.24.0. Every ggml symbol libtranscribe references exists
+transcribe.cpp 0.4.2 vendors ggml 0.26.0 plus four patches. The shared ggml
+is now 1.0.0 (llama.cpp b12611, `../llama-cpp-sys-2`): libtranscribe links
+against it with no missing symbol. Parakeet TDT v2 gave byte-identical
+transcripts to the ggml 0.24 build on all 291 English eval clips; 5 of 88
+German/French/Hindi clips (which v2, English-only, cannot transcribe) moved
+slightly, with WER unchanged. Before that,
+llama-cpp-sys-2 0.1.157 shipped ggml 0.24.0. Every ggml symbol libtranscribe references exists
 in the 0.24 archives, and on this machine (M5 Max, Metal) Parakeet TDT v2 and
 v3 gave byte-identical transcripts on 379 clips built either way. Of the four
 patches, three are absent here: the reg filter (above), a threadpool barrier

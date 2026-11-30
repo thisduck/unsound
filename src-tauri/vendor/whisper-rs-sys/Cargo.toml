@@ -23,7 +23,7 @@ intel-sycl = []
 [dependencies]
 # Supplies ggml (DEP_LLAMA_GGML_CMAKE_DIR). whisper.cpp must be a release built
 # for a compatible ggml; update the two together.
-llama-cpp-sys-2 = "0.1.157"
+llama-cpp-sys-2 = "0.1.161"
 
 [build-dependencies]
 cmake = "0.1"

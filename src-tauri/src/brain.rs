@@ -36,6 +36,7 @@ pub enum Brain {
 /// first — used when no assistant model is chosen.
 const PREFERRED: &[&str] = &[
     "gemma-4-26b-a4b",
+    "inkling-2-mini",
     "qwen3.6-35b-a3b",
     "gpt-oss-20b",
     "gemma-4-12b",

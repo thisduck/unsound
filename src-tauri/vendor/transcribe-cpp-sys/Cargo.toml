@@ -65,7 +65,7 @@ path = "bindings/rust/sys/src/lib.rs"
 
 # unsound: ggml comes from llama-cpp-sys-2 (DEP_LLAMA_GGML_CMAKE_DIR).
 [dependencies.llama-cpp-sys-2]
-version = "0.1.157"
+version = "0.1.161"
 
 [build-dependencies.cmake]
 version = "0.1"

@@ -3,8 +3,7 @@ use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaChatTemplate, LlamaModel};
-use llama_cpp_2::TokenToStringError;
+use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use std::num::NonZeroU32;
@@ -307,6 +306,11 @@ fn render_prompt(model: &LlamaModel, messages: &[(&str, String)]) -> Result<Stri
     if arch == "gemma4" {
         return Ok(render_gemma4(&msgs));
     }
+    // Inkling 2's Jinja template is outside that table too, and reasons by
+    // default (effort 0.9).
+    if arch.starts_with("inkling2") {
+        return Ok(render_inkling2(&msgs));
+    }
 
     // 1. The model's embedded template (works for models llama.cpp knows).
     if let Ok(t) = model.chat_template(None) {
@@ -355,6 +359,28 @@ fn render_gemma4(messages: &[(String, String)]) -> String {
         out.push_str(&format!("<|turn>{role}\n{}<turn|>\n", content.trim()));
     }
     out.push_str("<|turn>model\n<|channel>thought\n<channel|>");
+    out
+}
+
+/// Inkling 2's native chat format (from its embedded Jinja template), with
+/// thinking off: effort 0 goes in a system message after any system prompt,
+/// as the template places it, and the model turn opens on a text block.
+fn render_inkling2(messages: &[(String, String)]) -> String {
+    let mut out = String::new();
+    let mut rest = messages;
+    if let Some((_, content)) = messages.first().filter(|(r, _)| r == "system") {
+        out.push_str(&format!("<|message_system|><|content_text|>{}<|end_message|>", content.trim()));
+        rest = &messages[1..];
+    }
+    out.push_str("<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>");
+    for (role, content) in rest {
+        let role = if role == "assistant" { "model" } else { role.as_str() };
+        out.push_str(&format!("<|message_{role}|><|content_text|>{}<|end_message|>", content.trim()));
+        if role == "model" {
+            out.push_str("<|content_model_end_sampling|>");
+        }
+    }
+    out.push_str("<|message_model|><|content_text|>");
     out
 }
 
@@ -565,9 +591,7 @@ fn cleanup_prompt(
 }
 
 fn tokenize(model: &LlamaModel, prompt: &str) -> Result<Vec<LlamaToken>, String> {
-    model
-        .str_to_token(prompt, AddBos::Always)
-        .map_err(|e| format!("tokenization failed: {e}"))
+    Ok(model.vocab().tokenize(prompt.as_bytes(), true, true))
 }
 
 /// Largest context the Q&A slot keeps resident; its KV cache scales with it.
@@ -703,7 +727,7 @@ impl Default for Gen<'_> {
 }
 
 /// End-of-turn markers some models print as text instead of an EOG token.
-const STOP_TEXT: [&str; 5] = ["<turn|>", "<|im_end|>", "<end_of_turn>", "<|return|>", "<|end|>"];
+const STOP_TEXT: [&str; 6] = ["<turn|>", "<|im_end|>", "<end_of_turn>", "<|return|>", "<|end|>", "<|end_message|>"];
 
 /// Sample from a context whose prompt (`n_prompt` tokens) is already in, to
 /// end-of-generation, streaming decoded UTF-8 chunks to `on_token`. A leading
@@ -745,15 +769,11 @@ fn sample(
             Some(g) => grammar_pick(ctx, g, batch.n_tokens() - 1)?,
             None => sampler.sample(ctx, batch.n_tokens() - 1),
         };
-        if model.is_eog_token(token) {
+        let vocab = model.vocab();
+        if vocab.is_eog(token) {
             break;
         }
-        let bytes = match model.token_to_piece_bytes(token, 64, true, None) {
-            Err(TokenToStringError::InsufficientBufferSpace(i)) => model
-                .token_to_piece_bytes(token, (-i).max(1) as usize, true, None)
-                .map_err(|e| e.to_string())?,
-            other => other.map_err(|e| e.to_string())?,
-        };
+        let bytes = vocab.token_to_piece(token, true, None);
         let mut chunk = utf8.push(&bytes);
         if gen.force_lowercase {
             chunk = chunk.to_lowercase();
@@ -836,10 +856,7 @@ fn visible_start(output: &str) -> Option<usize> {
 /// Tokens for plain text (no template), e.g. to size transcript chunks.
 pub fn count_text_tokens(state: &LlmState, model_path: &Path, text: &str) -> Result<usize, String> {
     let model = state.model_for(model_path)?;
-    Ok(model
-        .str_to_token(text, AddBos::Never)
-        .map_err(|e| format!("tokenization failed: {e}"))?
-        .len())
+    Ok(model.vocab().tokenize(text.as_bytes(), false, true).len())
 }
 
 /// The longest prompt worth sending this model: what it was trained on, capped
@@ -986,6 +1003,25 @@ mod tests {
         assert_eq!(
             p,
             "<|turn>system\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+        );
+    }
+
+    #[test]
+    fn renders_inkling2_messages_with_thinking_off() {
+        let p = render_inkling2(&[
+            ("system".into(), "Be brief.".into()),
+            ("user".into(), "Hi".into()),
+            ("assistant".into(), "Hello.".into()),
+            ("user".into(), "Bye".into()),
+        ]);
+        assert_eq!(
+            p,
+            "<|message_system|><|content_text|>Be brief.<|end_message|>\
+             <|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\
+             <|message_user|><|content_text|>Hi<|end_message|>\
+             <|message_model|><|content_text|>Hello.<|end_message|><|content_model_end_sampling|>\
+             <|message_user|><|content_text|>Bye<|end_message|>\
+             <|message_model|><|content_text|>"
         );
     }
 

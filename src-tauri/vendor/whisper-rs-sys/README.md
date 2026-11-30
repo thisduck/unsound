@@ -10,10 +10,10 @@ whisper-rs-sys 0.15.0 with these changes, wired in by `[patch.crates-io]` in
    the M5 GPU's neural accelerators disabled for both). Here whisper.cpp builds
    with `WHISPER_USE_SYSTEM_GGML` against the ggml llama-cpp-sys-2 installs and
    exports (`DEP_LLAMA_GGML_CMAKE_DIR`), and links no ggml of its own.
-2. **whisper.cpp v1.9.4** (was 1.8.3), a release built for a ggml close to
-   llama-cpp-sys-2 0.1.157's (0.23 vs 0.24). Its API only adds to 1.8.3's, so
-   whisper-rs 0.16 is unchanged.
-3. **Parakeet exposed** (spike). whisper.cpp v1.9.4 ships its own Parakeet TDT
+2. **whisper.cpp v1.9.6** (was 1.9.4), the release built for ggml 1.0.0, the
+   same ggml as the vendored llama.cpp b12611 (`../llama-cpp-sys-2`).
+   `include/` is unchanged from 1.9.4, so whisper-rs 0.16 is unchanged.
+3. **Parakeet exposed** (spike). whisper.cpp ships its own Parakeet TDT
    engine (`include/parakeet.h`, `src/parakeet.cpp`), built by the same CMake
    run on the same ggml. `wrapper.h` adds it to the bindings and `build.rs`
    links `libparakeet`, so `whisper_rs_sys::parakeet_*` is callable (used by
@@ -25,7 +25,7 @@ whisper-rs-sys 0.15.0 with these changes, wired in by `[patch.crates-io]` in
    whisper-rs but never touches llama-cpp-2 still links the ggml archives
    (before, such a binary failed with undefined `ggml_*`).
 
-`whisper.cpp/` holds only what the build needs from the v1.9.4 tag: `src/`,
+`whisper.cpp/` holds only what the build needs from the v1.9.6 tag: `src/`,
 `cmake/`, `include/`, `CMakeLists.txt`, `LICENSE` (MIT), and
 `bindings/javascript/package-tmpl.json` (read by its CMake configure).
 `src/bindings.rs` is the crate's fallback, used only if bindgen fails.
