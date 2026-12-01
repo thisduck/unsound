@@ -4,7 +4,7 @@ use crate::{llm, store, summary, AppState};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, path::Path};
+use std::collections::HashSet;
 use tauri::{AppHandle, Manager};
 
 const INSTRUCTIONS: &str = r#"Answer questions using the local meeting archive. You can call search (short keywords; try synonyms if necessary), read (meetingId and startMs; returns a transcript window and summary), or finish. You have at most five tool calls. Use short topic keywords, for example "retention recordings", instead of copying the entire question. Search both transcripts and summaries. Read surrounding transcript before attributing a quote or deciding whether a proposal was accepted or canceled. Catalog dates help identify recent meetings; search can find older ones. Read later windows when necessary.
@@ -285,7 +285,7 @@ fn validate(step: Step, sources: &[Source], searches: Vec<String>) -> Result<Ans
 
 pub fn run(
     app: &AppHandle,
-    path: &Path,
+    model: &llm::Model,
     question: &str,
     scope: Option<&str>,
     history: &[Turn],
@@ -293,7 +293,7 @@ pub fn run(
     research(
         &app.state::<store::Db>(),
         &app.state::<AppState>().llm,
-        path,
+        model,
         question,
         scope,
         history,
@@ -302,7 +302,7 @@ pub fn run(
 fn research(
     db: &store::Db,
     llm: &llm::LlmState,
-    path: &Path,
+    model: &llm::Model,
     question: &str,
     scope: Option<&str>,
     history: &[Turn],
@@ -330,19 +330,19 @@ fn research(
             answer: t.answer.chars().take(2000).collect(),
         })
         .collect();
-    let budget = llm::prompt_budget(llm, path)?.min(20_000);
+    let budget = llm::prompt_budget(llm, model)?.min(20_000);
     for round in 0..7 {
         let mut known: Vec<_> = archive.known.iter().cloned().collect();
         known.sort();
         let messages=[("system",INSTRUCTIONS.to_string()),("user",json!({"question":question,"scope":scope,"history":context,"catalog":catalog,"availableMeetingIds":known,"sources":archive.sources,"toolsUsed":searches,"errors":errors,"callsRemaining":5usize.saturating_sub(round)}).to_string())];
-        if llm::count_text_tokens(llm, path, &format!("{}{}", messages[0].1, messages[1].1))? + 2200
+        if llm::count_text_tokens(llm, model, &format!("{}{}", messages[0].1, messages[1].1))? + 2200
             > budget
         {
             return Err("The evidence is too large for this model. Ask a narrower question or choose a larger-context model.".into());
         }
         let value = llm::chat_json_in_slot(
             llm,
-            path,
+            model,
             &messages,
             &schema(&archive.sources, &known, round),
             2200,
@@ -515,7 +515,7 @@ mod tests {
         for i in 0..15 {
             store::create_meeting(&db,&serde_json::from_value(json!({"id":format!("recent{i}"),"title":"Other topic","startedAt":"2026-10-15T10:00:00Z"})).unwrap()).unwrap();
         }
-        let path = std::path::PathBuf::from(std::env::var("LLM_MODEL").expect("set LLM_MODEL"));
+        let path = llm::Model::Local(std::path::PathBuf::from(std::env::var("LLM_MODEL").expect("set LLM_MODEL")));
         let answer=research(&db,&llm::LlmState::default(),&path,"What did we agree about retaining recordings? Pull the exact quote and identify the speaker.",None,&[]).unwrap();
         println!("{}", serde_json::to_string_pretty(&answer).unwrap());
         assert!(!answer.searches.is_empty());

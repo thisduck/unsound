@@ -2,6 +2,10 @@ import { ReactNode, useEffect, useId, useRef, useState } from "react";
 import { api, DictEntry, formatBytes, formatShortcut, ModelInfo, ModelKind, on, Style } from "./api";
 import { Icon, useConfirm } from "./ui";
 import { supportedLanguageNames } from "./speech";
+import { DataPolicyNote, modelPolicy } from "./dataPolicies";
+
+/// Keychain entry for the hosted models' provider (see `cloud.rs`).
+const FIREWORKS_KEY = "fireworks-api-key";
 
 /* ── layout helpers shared by settings, onboarding and meeting setup ── */
 
@@ -723,7 +727,16 @@ export function ModelRow({
       <div className="pref-text">
         <div className="pref-label">
           {model.name}
-          {model.downloaded ? (
+          {model.provider ? (
+            <>
+              <span className="badge neutral">Cloud</span>
+              {model.downloaded ? (
+                <span className="badge ok">Ready</span>
+              ) : (
+                <span className="badge warn">Needs key</span>
+              )}
+            </>
+          ) : model.downloaded ? (
             <span className="badge ok">Installed</span>
           ) : (
             model.recommended && <span className="badge">Recommended</span>
@@ -737,12 +750,12 @@ export function ModelRow({
               {" · "}
               <span title={supportedLanguageNames(model) || undefined}>{model.languages}</span>
             </>
-          )}{" "}
-          · {formatBytes(model.sizeBytes)}
+          )}
+          {!model.provider && <> · {formatBytes(model.sizeBytes)}</>}
         </div>
       </div>
       <div className="pref-control">
-        {progress ? (
+        {model.provider ? null : progress ? (
           <div
             className="progress"
             role="progressbar"
@@ -821,10 +834,12 @@ export function ModelLibrary({
     });
   };
 
+  const cloud = models.filter((m) => m.provider);
+
   return (
     <>
       {LIBRARY_GROUPS.filter((g) => !compact || !g.full).map((g) => {
-        const list = models.filter((m) => m.kind === g.kind);
+        const list = models.filter((m) => m.kind === g.kind && !m.provider);
         if (list.length === 0) return null;
         return (
           <PrefGroup key={g.kind} title={g.title} hint={compact ? undefined : g.hint}>
@@ -842,7 +857,67 @@ export function ModelLibrary({
           </PrefGroup>
         );
       })}
+      {!compact && cloud.length > 0 && (
+        <PrefGroup
+          title="Cloud models"
+          hint="Run on Fireworks instead of this Mac: nothing to download and no memory used. Dictation text and meeting transcripts are sent to Fireworks; audio stays on this Mac."
+        >
+          <PrefCard>
+            <ProviderKeyRow saved={cloud.some((m) => m.downloaded)} onChanged={onChanged} onError={onError} />
+            {cloud.map((m) => (
+              <ModelRow key={m.id} model={m} onDownload={start} />
+            ))}
+            <DataPolicyNote policy={modelPolicy(cloud[0])} />
+          </PrefCard>
+        </PrefGroup>
+      )}
       {dialog}
     </>
+  );
+}
+
+/// The Fireworks API key, kept in the Keychain. Saving it makes the cloud
+/// models available everywhere a model is chosen.
+function ProviderKeyRow({
+  saved,
+  onChanged,
+  onError,
+}: {
+  saved: boolean;
+  onChanged: () => void;
+  onError: (msg: string | null) => void;
+}) {
+  const [value, setValue] = useState("");
+  const store = async (key: string) => {
+    onError(null);
+    try {
+      await api.setSecret(FIREWORKS_KEY, key);
+      setValue("");
+      onChanged();
+    } catch (e) {
+      onError(String(e));
+    }
+  };
+  return (
+    <PrefRow
+      label="Fireworks API key"
+      desc={saved ? "Saved in your Keychain." : "Create one at fireworks.ai, under API Keys."}
+    >
+      <input
+        className="input wide"
+        type="password"
+        aria-label="Fireworks API key"
+        value={value}
+        placeholder={saved ? "••••••••" : "Paste key"}
+        onChange={(e) => setValue(e.target.value)}
+        onBlur={() => value.trim() && store(value.trim())}
+        onKeyDown={(e) => e.key === "Enter" && value.trim() && store(value.trim())}
+      />
+      {saved && (
+        <button className="btn btn-quiet btn-sm danger" onClick={() => store("")}>
+          Remove
+        </button>
+      )}
+    </PrefRow>
   );
 }

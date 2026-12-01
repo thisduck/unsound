@@ -18,13 +18,13 @@
 use crate::tools::{claude_code, codex, shell_env};
 use crate::{llm, models, secrets, settings, AppState};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
 pub enum Brain {
-    Local { path: PathBuf, name: String },
+    /// A model from the library: downloaded, or hosted with the user's key.
+    Local { model: llm::Model, name: String },
     /// OpenAI or any OpenAI-compatible server.
     OpenAi { base: String, key: Option<String>, model: String },
     Anthropic { key: String, model: String },
@@ -108,10 +108,11 @@ impl Brain {
                     .iter()
                     .find_map(|id| downloaded.iter().find(|m| m.id == *id))
             })
-            .or_else(|| downloaded.first())
+            // Never send prompts off the Mac unless a cloud model was chosen.
+            .or_else(|| downloaded.iter().find(|m| m.provider.is_none()))
             .ok_or("download a language model first (Settings → models) — the assistant needs one")?;
         Ok(Brain::Local {
-            path: models::downloaded_model_path(app, &pick.id)?,
+            model: models::llm_model(app, &pick.id)?,
             name: pick.name.clone(),
         })
     }
@@ -138,7 +139,7 @@ impl Brain {
     /// Whether this backend sends prompts off the machine.
     pub fn is_cloud(&self) -> bool {
         match self {
-            Brain::Local { .. } => false,
+            Brain::Local { model, .. } => matches!(model, llm::Model::Cloud(_)),
             Brain::OpenAi { base, .. } => !(base.contains("localhost") || base.contains("127.0.0.1")),
             _ => true,
         }
@@ -146,8 +147,8 @@ impl Brain {
 
     /// A JSON object matching `schema`.
     pub fn json(&self, app: &AppHandle, messages: &[(&str, String)], schema: &Value, max_tokens: usize) -> Result<Value, String> {
-        if let Brain::Local { path, .. } = self {
-            return llm::chat_json(&app.state::<AppState>().llm, path, messages, schema, max_tokens);
+        if let Brain::Local { model, .. } = self {
+            return llm::chat_json(&app.state::<AppState>().llm, model, messages, schema, max_tokens);
         }
         // OpenAI's strict mode and Anthropic need closed objects; free-form
         // objects travel as JSON strings and are decoded on the way back.
@@ -158,7 +159,7 @@ impl Brain {
         let (strict, encoded) = if needs_strict { strictify(schema) } else { (schema.clone(), Vec::new()) };
         let raw = match self {
             Brain::OpenAi { base, key, model } => {
-                openai_chat(base, key.as_deref(), model, messages, &strict, openai_strict, max_tokens)?
+                openai_chat(base, key.as_deref(), model, messages, &strict, openai_strict, max_tokens, None)?
             }
             Brain::Anthropic { key, model } => anthropic_json(key, model, messages, &strict)?,
             Brain::ClaudeCli { model } => claude_json(model, messages, &strict)?,
@@ -251,7 +252,7 @@ fn decode_at(v: &mut Value, path: &[String]) {
 
 // ---- hosted APIs ---------------------------------------------------------------
 
-fn http() -> Result<reqwest::Client, String> {
+pub(crate) fn http() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(300))
         .build()
@@ -259,8 +260,10 @@ fn http() -> Result<reqwest::Client, String> {
 }
 
 /// OpenAI chat completions (or a compatible server), trying the strongest
-/// structured-output mode the server accepts.
-fn openai_chat(
+/// structured-output mode the server accepts. `extra` fields (e.g. a
+/// provider's reasoning setting) go into every attempt's request body.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn openai_chat(
     base: &str,
     key: Option<&str>,
     model: &str,
@@ -268,6 +271,7 @@ fn openai_chat(
     schema: &Value,
     strict: bool,
     max_tokens: usize,
+    extra: Option<&Value>,
 ) -> Result<Value, String> {
     let url = if base.ends_with("/chat/completions") {
         base.to_string()
@@ -286,6 +290,11 @@ fn openai_chat(
     let mut last_err = String::new();
     for mode in modes {
         let mut body = json!({"model": model, "messages": msgs, "max_completion_tokens": max_tokens.max(2000)});
+        if let Some(Value::Object(fields)) = extra {
+            for (k, v) in fields {
+                body[k] = v.clone();
+            }
+        }
         match &mode {
             Some(m) => body["response_format"] = m.clone(),
             None => {
@@ -684,7 +693,7 @@ mod tests {
         let models = list_models("compatible", &base).unwrap();
         println!("models: {models:?}");
         let _ = (&strict, &encoded);
-        let v = match openai_chat(&base, None, &models[0], &messages, &schema, false, 500).unwrap() {
+        let v = match openai_chat(&base, None, &models[0], &messages, &schema, false, 500, None).unwrap() {
             Value::String(text) => llm::parse_json_reply(&text).unwrap(),
             v => v,
         };
@@ -758,7 +767,7 @@ mod reliability_tests {
             authorizations
         });
         let request = |key| openai_chat(&base, Some(key), "test-model",
-            &[("user", "test".into())], &json!({"type": "object"}), true, 32);
+            &[("user", "test".into())], &json!({"type": "object"}), true, 32, None);
         assert!(request("expired-test-key").unwrap_err().contains("401"));
         assert_eq!(request("replacement-test-key").unwrap(), json!("replacement accepted"));
         assert_eq!(server.join().unwrap(), ["Bearer expired-test-key", "Bearer replacement-test-key"]);

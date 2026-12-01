@@ -14,6 +14,7 @@ import {
   StylesSection,
 } from "./sections";
 import { AssistantSection, MeetingsSection } from "./AssistantSettings";
+import { DataPolicyNote, modelPolicy } from "./dataPolicies";
 import { PermissionsPane, useOpenPermissions } from "./Permissions";
 import { Icon, IconName, Segmented, useConfirm } from "./ui";
 
@@ -48,7 +49,7 @@ const SECTIONS: { id: SettingsSection; label: string; icon: IconName; desc: stri
     id: "models",
     label: "Models",
     icon: "download",
-    desc: "Download and manage the models that run on this Mac.",
+    desc: "Download models that run on this Mac, or add a key for cloud models.",
   },
   {
     id: "permissions",
@@ -369,22 +370,25 @@ function DictationPane({
     onChange: (id: string) => void,
     options: ModelInfo[],
   ) => (
-    <PrefRow label={label} desc={desc}>
-      {options.length === 0 ? (
-        <button className="btn btn-secondary btn-sm" onClick={onOpenModels}>
-          Download a model
-        </button>
-      ) : (
-        <select className="select" aria-label={label} value={value} onChange={(e) => onChange(e.target.value)}>
-          {!options.some((m) => m.id === value) && <option value="">Choose…</option>}
-          {options.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.name}
-            </option>
-          ))}
-        </select>
-      )}
-    </PrefRow>
+    <>
+      <PrefRow label={label} desc={desc}>
+        {options.length === 0 ? (
+          <button className="btn btn-secondary btn-sm" onClick={onOpenModels}>
+            Download a model
+          </button>
+        ) : (
+          <select className="select" aria-label={label} value={value} onChange={(e) => onChange(e.target.value)}>
+            {!options.some((m) => m.id === value) && <option value="">Choose…</option>}
+            {options.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name}
+              </option>
+            ))}
+          </select>
+        )}
+      </PrefRow>
+      <DataPolicyNote policy={modelPolicy(options.find((m) => m.id === value))} />
+    </>
   );
 
   return (

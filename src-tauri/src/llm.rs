@@ -8,7 +8,7 @@ use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use std::num::NonZeroU32;
 use std::ops::Deref;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
@@ -56,7 +56,7 @@ fn backend() -> Result<&'static LlamaBackend, String> {
 #[derive(Default)]
 pub struct LlmState {
     /// Loaded models, least recently used first.
-    loaded: Mutex<Vec<(String, Arc<Model>)>>,
+    loaded: Mutex<Vec<(String, Arc<Loaded>)>>,
     /// Cleanup's long-lived context. Every take's prompt opens with the same
     /// ~1.1k tokens (instructions, style samples, examples); keeping them
     /// processed saves ~0.6 s per take.
@@ -71,17 +71,17 @@ pub struct LlmState {
 struct CachedContext {
     // Declared before `model` so it drops first: it borrows the model.
     ctx: LlamaContext<'static>,
-    model: Arc<Model>,
+    model: Arc<Loaded>,
     tokens: Vec<LlamaToken>,
 }
 
 /// A loaded model and what its contexts cost in GPU memory.
-struct Model {
+struct Loaded {
     llama: LlamaModel,
     ctx_cost: CtxCost,
 }
 
-impl Deref for Model {
+impl Deref for Loaded {
     type Target = LlamaModel;
     fn deref(&self) -> &LlamaModel {
         &self.llama
@@ -151,6 +151,13 @@ fn measure_ctx_cost(backend: &LlamaBackend, model: &LlamaModel) -> Result<CtxCos
 // The context is only ever used by whoever holds the slot's mutex.
 unsafe impl Send for CachedContext {}
 
+/// The model a prompt runs on: a downloaded GGUF in-process, or a hosted one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Model {
+    Local(PathBuf),
+    Cloud(&'static crate::cloud::CloudModel),
+}
+
 /// Which long-lived context a prompt may reuse.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Slot {
@@ -160,7 +167,7 @@ pub enum Slot {
 
 /// The longest context `model` could hold with the GPU budget otherwise to
 /// itself; `None` when the budget is unknown.
-fn ctx_fit(model: &Model) -> Option<usize> {
+fn ctx_fit(model: &Loaded) -> Option<usize> {
     let (total, _) = gpu_memory();
     if total == 0 {
         return None;
@@ -185,7 +192,7 @@ impl LlmState {
         }
     }
 
-    fn model_for(&self, model_path: &Path) -> Result<Arc<Model>, String> {
+    fn model_for(&self, model_path: &Path) -> Result<Arc<Loaded>, String> {
         let key = model_path.to_string_lossy().to_string();
         let mut loaded = self.loaded.lock().unwrap();
         if let Some(i) = loaded.iter().position(|(p, _)| *p == key) {
@@ -204,7 +211,7 @@ impl LlmState {
         let llama = LlamaModel::load_from_file(backend, model_path, &params)
             .map_err(|e| format!("failed to load LLM: {e}"))?;
         let ctx_cost = measure_ctx_cost(backend, &llama)?;
-        let model = Arc::new(Model { llama, ctx_cost });
+        let model = Arc::new(Loaded { llama, ctx_cost });
         loaded.push((key, model.clone()));
         Ok(model)
     }
@@ -213,11 +220,11 @@ impl LlmState {
     /// other models' contexts, then least recently used models, then `keep`'s
     /// contexts. A slot someone is using is skipped (its holder may be the
     /// caller), as is a model a running prompt still holds.
-    fn make_room(&self, loaded: &mut Vec<(String, Arc<Model>)>, need: u64, keep: Option<&Arc<Model>>) {
+    fn make_room(&self, loaded: &mut Vec<(String, Arc<Loaded>)>, need: u64, keep: Option<&Arc<Loaded>>) {
         if fits_on_gpu(need) {
             return;
         }
-        let is_keep = |m: &Arc<Model>| keep.is_some_and(|k| Arc::ptr_eq(k, m));
+        let is_keep = |m: &Arc<Loaded>| keep.is_some_and(|k| Arc::ptr_eq(k, m));
         let drop_contexts = |of_keep: bool| {
             for slot in [&self.cleanup, &self.qa] {
                 if let Ok(mut c) = slot.try_lock() {
@@ -506,7 +513,7 @@ pub fn strip_reasoning(text: &str) -> String {
 pub fn cleanup_text(
     app: &AppHandle,
     state: &LlmState,
-    model_path: &Path,
+    model: &Model,
     system_prompt: &str,
     transcript: &str,
     style: Option<&crate::settings::Style>,
@@ -520,7 +527,7 @@ pub fn cleanup_text(
     let emit = &mut |t: &str| {
         let _ = app.emit("llm-token", serde_json::json!({ "takeId": take_id, "chunk": t }));
     };
-    cleanup(emit, state, model_path, system_prompt, transcript, style, target_lang, transliterate)
+    cleanup(emit, state, model, system_prompt, transcript, style, target_lang, transliterate)
 }
 
 /// `cleanup_text`, streaming tokens to `on_token`.
@@ -528,32 +535,36 @@ pub fn cleanup_text(
 fn cleanup(
     on_token: &mut dyn FnMut(&str),
     state: &LlmState,
-    model_path: &Path,
+    model: &Model,
     system_prompt: &str,
     transcript: &str,
     style: Option<&crate::settings::Style>,
     target_lang: Option<&str>,
     transliterate: bool,
 ) -> Result<String, String> {
-    let backend = backend()?;
-    let model = state.model_for(model_path)?;
-    let (prompt, force_lowercase) = cleanup_prompt(
-        &model,
-        system_prompt,
-        transcript,
-        style,
-        target_lang,
-        transliterate,
-    )?;
-    let tokens = tokenize(&model, &prompt)?;
-    let gen = Gen {
-        temperature: 0.2,
-        force_lowercase,
-        ..Default::default()
+    let (messages, force_lowercase) =
+        cleanup_messages(system_prompt, transcript, style, target_lang, transliterate);
+    let output = match model {
+        Model::Cloud(m) if force_lowercase => {
+            crate::cloud::chat(m, &messages, 0.2, MAX_NEW_TOKENS, &mut |t| on_token(&t.to_lowercase()))?
+                .to_lowercase()
+        }
+        Model::Cloud(m) => crate::cloud::chat(m, &messages, 0.2, MAX_NEW_TOKENS, on_token)?,
+        Model::Local(path) => {
+            let backend = backend()?;
+            let model = state.model_for(path)?;
+            let prompt = render_prompt(&model, &messages)?;
+            let tokens = tokenize(&model, &prompt)?;
+            let gen = Gen {
+                temperature: 0.2,
+                force_lowercase,
+                ..Default::default()
+            };
+            with_prompt(state, Slot::Cleanup, backend, &model, &tokens, MAX_NEW_TOKENS, |ctx, batch| {
+                sample(on_token, &model, ctx, batch, tokens.len(), &gen)
+            })?
+        }
     };
-    let output = with_prompt(state, Slot::Cleanup, backend, &model, &tokens, MAX_NEW_TOKENS, |ctx, batch| {
-        sample(on_token, &model, ctx, batch, tokens.len(), &gen)
-    })?;
 
     // Small models occasionally echo the wrapper tags; strip them.
     let mut out = output.as_str();
@@ -564,24 +575,25 @@ fn cleanup(
 
 /// Load the cleanup model and process the part of the prompt every take
 /// shares, so the first take after launch — or after a change of model, style
-/// or language — is as quick as the rest.
+/// or language — is as quick as the rest. Hosted models need no warming.
 pub fn prime_cleanup(
     state: &LlmState,
-    model_path: &Path,
+    model: &Model,
     system_prompt: &str,
     style: Option<&crate::settings::Style>,
     target_lang: Option<&str>,
     transliterate: bool,
 ) -> Result<(), String> {
+    let Model::Local(path) = model else { return Ok(()) };
     let backend = backend()?;
-    let model = state.model_for(model_path)?;
+    let model = state.model_for(path)?;
     // First the shared part alone (an empty transcript: the prompt matches a
     // real take's up to the transcript), then a dry-run take on top of it, one
     // token deep — so the GPU kernels a take uses (a short batch, then
     // single-token steps) are compiled now rather than during the first take.
     for transcript in ["", "okay, let's see how this sounds."] {
-        let (prompt, _) =
-            cleanup_prompt(&model, system_prompt, transcript, style, target_lang, transliterate)?;
+        let (messages, _) = cleanup_messages(system_prompt, transcript, style, target_lang, transliterate);
+        let prompt = render_prompt(&model, &messages)?;
         let tokens = tokenize(&model, &prompt)?;
         with_prompt(state, Slot::Cleanup, backend, &model, &tokens, MAX_NEW_TOKENS, |ctx, batch| {
             if transcript.is_empty() {
@@ -598,16 +610,15 @@ pub fn prime_cleanup(
     Ok(())
 }
 
-/// Build the cleanup prompt for `transcript`, and whether the style forces
-/// lowercase output.
-fn cleanup_prompt(
-    model: &LlamaModel,
+/// Build the cleanup conversation for `transcript`, and whether the style
+/// forces lowercase output.
+fn cleanup_messages(
     system_prompt: &str,
     transcript: &str,
     style: Option<&crate::settings::Style>,
     target_lang: Option<&str>,
     transliterate: bool,
-) -> Result<(String, bool), String> {
+) -> (Vec<(&'static str, String)>, bool) {
     let style = style.filter(|s| {
         !s.notes.trim().is_empty()
             || s.lowercase
@@ -661,7 +672,7 @@ fn cleanup_prompt(
     // obeyed — which is exactly where 1-3B models otherwise slip into
     // answering instead of cleaning.
     let wrap = |t: &str| format!("<transcript>\n{t}\n</transcript>");
-    let messages: Vec<(&str, String)> = vec![
+    let messages: Vec<(&'static str, String)> = vec![
         ("system", system_prompt.to_string()),
         (
             "user",
@@ -672,9 +683,8 @@ fn cleanup_prompt(
         ("assistant", "Please rewrite this in a more formal tone.".to_string()),
         ("user", format!("{}{final_user}", wrap(transcript))),
     ];
-    let prompt = render_prompt(model, &messages)?;
     let force_lowercase = style.map(|s| s.lowercase).unwrap_or(false);
-    Ok((prompt, force_lowercase))
+    (messages, force_lowercase)
 }
 
 fn tokenize(model: &LlamaModel, prompt: &str) -> Result<Vec<LlamaToken>, String> {
@@ -682,7 +692,7 @@ fn tokenize(model: &LlamaModel, prompt: &str) -> Result<Vec<LlamaToken>, String>
 }
 
 /// Largest context the Q&A slot keeps resident; its KV cache scales with it.
-fn qa_ctx_max(model: &Model) -> usize {
+fn qa_ctx_max(model: &Loaded) -> usize {
     ctx_fit(model).map_or(16_384, |fit| fit.min(65_536))
 }
 
@@ -690,7 +700,7 @@ fn qa_ctx_max(model: &Model) -> usize {
 fn new_context<'m>(
     state: &LlmState,
     backend: &LlamaBackend,
-    model: &'m Arc<Model>,
+    model: &'m Arc<Loaded>,
     n_ctx: usize,
 ) -> Result<LlamaContext<'m>, String> {
     state.make_room(&mut state.loaded.lock().unwrap(), model.ctx_cost.bytes(n_ctx), Some(model));
@@ -708,7 +718,7 @@ fn with_prompt<R>(
     state: &LlmState,
     slot: Slot,
     backend: &LlamaBackend,
-    model: &Arc<Model>,
+    model: &Arc<Loaded>,
     tokens: &[LlamaToken],
     reply_tokens: usize,
     f: impl FnOnce(&mut LlamaContext<'_>, &mut LlamaBatch<'_>) -> Result<R, String>,
@@ -944,34 +954,43 @@ fn visible_start(output: &str) -> Option<usize> {
     Some(0)
 }
 
-/// Tokens for plain text (no template), e.g. to size transcript chunks.
-pub fn count_text_tokens(state: &LlmState, model_path: &Path, text: &str) -> Result<usize, String> {
-    let model = state.model_for(model_path)?;
+/// Tokens for plain text (no template), e.g. to size transcript chunks. For a
+/// hosted model, whose tokenizer isn't here, an overestimate (3 bytes each).
+pub fn count_text_tokens(state: &LlmState, model: &Model, text: &str) -> Result<usize, String> {
+    let Model::Local(path) = model else { return Ok(text.len().div_ceil(3)) };
+    let model = state.model_for(path)?;
     Ok(model.vocab().tokenize(text.as_bytes(), false, true).len())
 }
 
 /// The longest prompt worth sending this model: what it was trained on, capped
-/// by what fits in GPU memory beside the model, minus room for a reply.
-pub fn prompt_budget(state: &LlmState, model_path: &Path) -> Result<usize, String> {
-    let model = state.model_for(model_path)?;
+/// by what fits in GPU memory beside the model, minus room for a reply. Hosted
+/// models get the cap a large Mac would.
+pub fn prompt_budget(state: &LlmState, model: &Model) -> Result<usize, String> {
+    let Model::Local(path) = model else { return Ok(96_000 - MAX_NEW_TOKENS - 256) };
+    let model = state.model_for(path)?;
     let trained = model.n_ctx_train() as usize;
     let trained = if trained == 0 { 8192 } else { trained };
     let memory = ctx_fit(&model).map_or(12_000, |fit| fit.min(96_000));
     Ok(trained.min(memory).saturating_sub(MAX_NEW_TOKENS + 256))
 }
 
-/// One chat completion with a local model. `slot` reuses a long-lived context
-/// (the prompt's shared prefix stays processed between calls).
+/// One chat completion. On a local model, `slot` reuses a long-lived context
+/// (the prompt's shared prefix stays processed between calls); a grammar
+/// applies only there (hosted JSON goes through `chat_json`).
 pub fn chat(
     state: &LlmState,
-    model_path: &Path,
+    model: &Model,
     messages: &[(&str, String)],
     gen: &Gen,
     slot: Option<Slot>,
     on_token: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
+    let path = match model {
+        Model::Cloud(m) => return crate::cloud::chat(m, messages, gen.temperature, gen.max_tokens, on_token),
+        Model::Local(path) => path,
+    };
     let backend = backend()?;
-    let model = state.model_for(model_path)?;
+    let model = state.model_for(path)?;
     let prompt = render_prompt(&model, messages)?;
     let tokens = tokenize(&model, &prompt)?;
     if tokens.is_empty() {
@@ -996,15 +1015,18 @@ pub fn chat(
 /// valid, complete structures — no native tool-calling format needed.
 pub fn chat_json(
     state: &LlmState,
-    model_path: &Path,
+    model: &Model,
     messages: &[(&str, String)],
     schema: &serde_json::Value,
     max_tokens: usize,
 ) -> Result<serde_json::Value, String> {
-    chat_json_in_slot(state,model_path,messages,schema,max_tokens,None)
+    chat_json_in_slot(state,model,messages,schema,max_tokens,None)
 }
 
-pub fn chat_json_in_slot(state:&LlmState,model_path:&Path,messages:&[(&str,String)],schema:&serde_json::Value,max_tokens:usize,slot:Option<Slot>)->Result<serde_json::Value,String> {
+pub fn chat_json_in_slot(state:&LlmState,model:&Model,messages:&[(&str,String)],schema:&serde_json::Value,max_tokens:usize,slot:Option<Slot>)->Result<serde_json::Value,String> {
+    if let Model::Cloud(m) = model {
+        return crate::cloud::json(m, messages, schema, max_tokens);
+    }
     let grammar = json_grammar(schema)?;
     let gen = Gen {
         temperature: 0.0,
@@ -1012,7 +1034,7 @@ pub fn chat_json_in_slot(state:&LlmState,model_path:&Path,messages:&[(&str,Strin
         grammar: Some(&grammar),
         force_lowercase: false,
     };
-    let text = chat(state, model_path, messages, &gen, slot, &mut |_| {})?;
+    let text = chat(state, model, messages, &gen, slot, &mut |_| {})?;
     parse_json_reply(&text)
 }
 
@@ -1146,9 +1168,10 @@ mod tests {
             (&long, None, None),
             (other, Some(&casual), None),
         ];
-        prime_cleanup(&state, &path, &system, None, None, false).unwrap();
+        prime_cleanup(&state, &Model::Local(path.clone()), &system, None, None, false).unwrap();
         for (transcript, style, lang) in takes {
-            let (prompt, lower) = cleanup_prompt(&model, &system, transcript, style, lang, false).unwrap();
+            let (messages, lower) = cleanup_messages(&system, transcript, style, lang, false);
+            let prompt = render_prompt(&model, &messages).unwrap();
             let tokens = tokenize(&model, &prompt).unwrap();
 
             let t = Instant::now();
@@ -1178,6 +1201,42 @@ mod tests {
             );
             assert_eq!(cached, fresh);
         }
+    }
+
+    /// Dictation cleanup on each hosted model: the same prompt as local
+    /// cleanup, streamed, with a style's lowercase applied. Uses the e2e
+    /// Keychain so the app's own key is untouched:
+    /// `FIREWORKS_API_KEY=… cargo test --features automation --lib -- --ignored cloud_cleanup --nocapture`
+    #[cfg(feature = "automation")]
+    #[test]
+    #[ignore]
+    fn cloud_cleanup_cleans_and_streams() {
+        let key = std::env::var("FIREWORKS_API_KEY").expect("set FIREWORKS_API_KEY");
+        crate::secrets::set(crate::settings::FIREWORKS_KEY, &key).unwrap();
+        let lowercase = Style {
+            id: "casual".into(),
+            name: "casual".into(),
+            notes: String::new(),
+            lowercase: true,
+            samples: vec!["sounds good, talk soon".into()],
+        };
+        let system = format!("{DEFAULT_CLEANUP_PROMPT}{}", dictionary_addendum(&[]));
+        let take = "um so can you send me the uh notes from yesterday's call i want to go over the pricing before friday";
+        for m in crate::cloud::MODELS {
+            for style in [None, Some(&lowercase)] {
+                let mut streamed = String::new();
+                let t = Instant::now();
+                let out = cleanup(&mut |c| streamed.push_str(c), &LlmState::default(), &Model::Cloud(m), &system, take, style, None, false).unwrap();
+                println!("{} lowercase={} {:.2}s: {out}", m.id, style.is_some(), t.elapsed().as_secs_f32());
+                assert_eq!(out, streamed.trim(), "{}", m.id);
+                assert!(!out.contains(" um ") && !out.contains(" uh "), "{}: {out}", m.id);
+                assert!(out.to_lowercase().contains("pricing"), "{}: {out}", m.id);
+                if style.is_some() {
+                    assert_eq!(out, out.to_lowercase(), "{}", m.id);
+                }
+            }
+        }
+        crate::secrets::delete(crate::settings::FIREWORKS_KEY).unwrap();
     }
 
     /// The cost measured at load must predict a real context's GPU memory, or

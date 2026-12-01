@@ -164,6 +164,8 @@ impl Default for AssistantSettings {
 pub const ENDPOINT_KEY: &str = "assistant-endpoint-key";
 pub const OPENAI_KEY: &str = "openai-api-key";
 pub const ANTHROPIC_KEY: &str = "anthropic-api-key";
+/// Keychain key for Fireworks, which serves the cloud cleanup/summary models.
+pub const FIREWORKS_KEY: &str = "fireworks-api-key";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]

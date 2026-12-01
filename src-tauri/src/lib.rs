@@ -8,6 +8,7 @@ mod audio_store;
 mod ax;
 mod brain;
 mod browser_meeting;
+mod cloud;
 mod deliver;
 pub mod detect;
 pub mod echo;
@@ -361,12 +362,12 @@ async fn warm_llm(
     target_lang: Option<String>,
     transliterate: bool,
 ) -> Result<(), String> {
-    let model_path = models::downloaded_model_path(&app, &model_id)?;
+    let model = models::llm_model(&app, &model_id)?;
     let (system_prompt, style) = cleanup_setup(&app, prompt, style_id);
     tauri::async_runtime::spawn_blocking(move || {
         llm::prime_cleanup(
             &app.state::<AppState>().llm,
-            &model_path,
+            &model,
             &system_prompt,
             style.as_ref(),
             target_lang.as_deref(),
@@ -389,7 +390,7 @@ async fn cleanup_text(
     take_id: Option<String>,
 ) -> Result<String, String> {
     let _work = updates::work_permit()?;
-    let model_path = models::downloaded_model_path(&app, &model_id)?;
+    let model = models::llm_model(&app, &model_id)?;
     let (system_prompt, style) = cleanup_setup(&app, prompt, style_id);
     let emitter = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
@@ -397,7 +398,7 @@ async fn cleanup_text(
         llm::cleanup_text(
             &app,
             &state.llm,
-            &model_path,
+            &model,
             &system_prompt,
             &text,
             style.as_ref(),
@@ -699,10 +700,10 @@ fn get_meeting(app: AppHandle, db: State<Db>, id: String) -> Result<Option<Meeti
 #[tauri::command]
 async fn summarize_meeting(app: AppHandle, meeting_id: String, model_id: String) -> Result<Meeting, String> {
     let _work = updates::work_permit()?;
-    let model_path = models::downloaded_model_path(&app, &model_id)?;
+    let model = models::llm_model(&app, &model_id)?;
     let worker = app.clone();
     let id = meeting_id.clone();
-    tauri::async_runtime::spawn_blocking(move || summary::summarize(&worker, &id, &model_path))
+    tauri::async_runtime::spawn_blocking(move || summary::summarize(&worker, &id, &model))
         .await
         .map_err(|e| e.to_string())??;
     let db = app.state::<Db>();
@@ -713,8 +714,8 @@ async fn summarize_meeting(app: AppHandle, meeting_id: String, model_id: String)
 #[tauri::command]
 async fn research_meetings(app: AppHandle, model_id: String, question: String, meeting_id: Option<String>, history: Option<Vec<meeting_research::Turn>>) -> Result<meeting_research::Answer, String> {
     let _work = updates::work_permit()?;
-    let path=models::downloaded_model_path(&app,&model_id)?;
-    tauri::async_runtime::spawn_blocking(move || meeting_research::run(&app,&path,&question,meeting_id.as_deref(),&history.unwrap_or_default())).await.map_err(|e|e.to_string())?
+    let model=models::llm_model(&app,&model_id)?;
+    tauri::async_runtime::spawn_blocking(move || meeting_research::run(&app,&model,&question,meeting_id.as_deref(),&history.unwrap_or_default())).await.map_err(|e|e.to_string())?
 }
 
 /// Full-text search across every meeting: transcript lines (with their time)
@@ -967,10 +968,11 @@ fn set_meeting_settings(app: AppHandle, meetings: settings::MeetingSettings) -> 
 }
 
 /// Secrets the settings UI may write (never read back — only "is it set?").
-const SECRET_KEYS: [&str; 4] = [
+const SECRET_KEYS: [&str; 5] = [
     tools::jira::TOKEN_KEY,
     settings::ENDPOINT_KEY,
     settings::OPENAI_KEY,
+    settings::FIREWORKS_KEY,
     settings::ANTHROPIC_KEY,
 ];
 

@@ -6,7 +6,8 @@ Speak into unsound and it writes down what you said, then quietly tidies it
 up: fixes punctuation, drops the "um"s and false starts, breaks it into
 paragraphs. Nothing you say ever leaves your computer — no cloud, no account,
 no internet. Model downloads and optional update checks use the network. Connected tools
-use the network as configured and approved.
+use the network as configured and approved. Optional cloud models send text (never
+audio) to their provider, and only once you add a key and choose one.
 
 [**Download the latest release →**](https://github.com/thisduck/unsound/releases)
 (macOS, Apple Silicon)
@@ -59,6 +60,10 @@ use the network as configured and approved.
 
 Pick the models you like from a built-in library (smaller and faster, or
 larger and sharper) — they download once and you can swap them anytime.
+On a Mac short on memory, add a Fireworks API key in **Settings › Models** to
+use GLM 5.3 Flash, Inkling 2 Mini or Inkling 2 Small in the cloud for cleanup,
+meeting notes and the assistant. Fireworks doesn't train on or store that text;
+each model picker shows the provider's data rules when a cloud model is chosen.
 
 ### macOS permissions
 

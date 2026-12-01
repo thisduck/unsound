@@ -16,7 +16,6 @@ use crate::util::clock;
 use crate::{AppState, notes_quality};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
-use std::path::Path;
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -113,9 +112,14 @@ fn chunk_text(segs: &[&Segment]) -> String {
     segs.iter().map(|s| format!("[S{}] {}", s.id, render_line(s, &none))).collect::<Vec<_>>().join("\n")
 }
 
-fn signature(model_path: &Path, text: &str) -> String {
+fn signature(model: &llm::Model, text: &str) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    model_path.to_string_lossy().hash(&mut h);
+    // A local model hashes its path, as before hosted models existed, so
+    // stored extractions stay valid.
+    match model {
+        llm::Model::Local(path) => path.to_string_lossy().hash(&mut h),
+        llm::Model::Cloud(m) => format!("{}:{}", m.provider, m.model).hash(&mut h),
+    }
     notes_quality::PROMPT.hash(&mut h);
     text.hash(&mut h);
     format!("{:016x}", h.finish())
@@ -127,7 +131,7 @@ fn signature(model_path: &Path, text: &str) -> String {
 pub fn ensure_chunks(
     app: &AppHandle,
     meeting_id: &str,
-    model_path: &Path,
+    model: &llm::Model,
     upto_ms: Option<i64>,
 ) -> Result<Vec<Chunk>, String> {
     let db = app.state::<Db>();
@@ -144,7 +148,7 @@ pub fn ensure_chunks(
             break;
         }
         let text = chunk_text(segs);
-        let sig = signature(model_path, &text);
+        let sig = signature(model, &text);
         if let Some(c) = cached.get(idx).filter(|c| c.signature == sig) {
             out.push(c.clone());
             continue;
@@ -159,7 +163,7 @@ pub fn ensure_chunks(
                 out.push(c);
                 continue;
             }
-            extract(app, model_path, segs)?
+            extract(app, model, segs)?
         };
         let chunk = Chunk {
             idx: *idx,
@@ -183,12 +187,12 @@ pub fn ensure_chunks(
     Ok(out)
 }
 
-fn extract(app: &AppHandle, model_path: &Path, segments: &[&Segment]) -> Result<String, String> {
-    extract_with(&app.state::<AppState>().llm, model_path, segments)
+fn extract(app: &AppHandle, model: &llm::Model, segments: &[&Segment]) -> Result<String, String> {
+    extract_with(&app.state::<AppState>().llm, model, segments)
 }
 
-fn extract_with(llm_state: &llm::LlmState, model_path: &Path, segments: &[&Segment]) -> Result<String, String> {
-    let facts = extract_facts(llm_state, model_path, segments)?;
+fn extract_with(llm_state: &llm::LlmState, model: &llm::Model, segments: &[&Segment]) -> Result<String, String> {
+    let facts = extract_facts(llm_state, model, segments)?;
     serde_json::to_string(&facts).map_err(|e| e.to_string())
 }
 
@@ -200,19 +204,19 @@ fn truncated(error: &str) -> bool {
 
 /// Extract facts for a run of segments. When the reply doesn't fit, split
 /// the run in half and extract each half, so busy stretches still succeed.
-fn extract_facts(llm_state: &llm::LlmState, model_path: &Path, segments: &[&Segment]) -> Result<notes_quality::Facts, String> {
+fn extract_facts(llm_state: &llm::LlmState, model: &llm::Model, segments: &[&Segment]) -> Result<notes_quality::Facts, String> {
     let messages = [
         ("system", notes_quality::PROMPT.to_string()),
         ("user", chunk_text(segments)),
     ];
     let mut messages=messages.to_vec();
     for attempt in 0..2 {
-        let value=match llm::chat_json(llm_state, model_path, &messages, &notes_quality::schema(segments), 6000) {
+        let value=match llm::chat_json(llm_state, model, &messages, &notes_quality::schema(segments), 6000) {
             Ok(value)=>value,
             Err(error) if truncated(&error) && segments.len()>=2 => {
                 let (first,second)=segments.split_at(segments.len()/2);
-                let mut facts=extract_facts(llm_state,model_path,first)?;
-                facts.facts.extend(extract_facts(llm_state,model_path,second)?.facts);
+                let mut facts=extract_facts(llm_state,model,first)?;
+                facts.facts.extend(extract_facts(llm_state,model,second)?.facts);
                 return Ok(facts);
             }
             Err(error)=>return Err(error),
@@ -236,13 +240,13 @@ fn is_empty_facts(facts: &str) -> bool {
 /// Summarize a meeting: bring extractions up to date (usually just the last
 /// stretch), compose and validate notes and action items, then save them together.
 /// Publishes validated text on `meeting-summary-token` and titles untitled meetings.
-pub fn summarize(app: &AppHandle, meeting_id: &str, model_path: &Path) -> Result<String, String> {
+pub fn summarize(app: &AppHandle, meeting_id: &str, model: &llm::Model) -> Result<String, String> {
     let db = app.state::<Db>();
     if crate::meeting_work::statuses(&db)?.iter().any(|w| w.meeting_id==meeting_id && (w.pending>0 || w.state=="recording")) {
         return Err("The transcript is still incomplete. Finish or retry saved audio before writing notes.".into());
     }
     let before=store::get_meeting(&db,meeting_id)?.ok_or("meeting not found")?.content_revision;
-    let chunks = ensure_chunks(app, meeting_id, model_path, None)?;
+    let chunks = ensure_chunks(app, meeting_id, model, None)?;
     let meeting = store::get_meeting(&db, meeting_id)?.ok_or("meeting not found")?;
     if meeting.content_revision!=before { return Err("The transcript, speakers, or notes changed during extraction. Generate notes again.".into()); }
     if chunks.iter().all(|c| is_empty_facts(&c.facts)) && meeting.notes.trim().is_empty() {
@@ -259,7 +263,7 @@ pub fn summarize(app: &AppHandle, meeting_id: &str, model_path: &Path) -> Result
         let terms = crate::glossary::dictionary_terms(&crate::settings::load(app));
         let material = notes_quality::compose_material(&facts,&meeting) + &spelling_reference(&names, &terms);
         let messages=[("system",notes_quality::COMPOSE_PROMPT.to_string()),("user",material)];
-        let value=llm::chat_json(&st.llm,model_path,&messages,&notes_quality::compose_schema(&facts),3500)?;
+        let value=llm::chat_json(&st.llm,model,&messages,&notes_quality::compose_schema(&facts),3500)?;
         notes_quality::compose(value,&facts,&meeting)?
     };
     // Publish only after all references have been checked; incomplete JSON or
@@ -276,7 +280,7 @@ pub fn summarize(app: &AppHandle, meeting_id: &str, model_path: &Path) -> Result
             max_tokens: 24,
             ..Default::default()
         };
-        if let Ok(title) = llm::chat(&st.llm, model_path, &messages, &gen, None, &mut |_| {}) {
+        if let Ok(title) = llm::chat(&st.llm, model, &messages, &gen, None, &mut |_| {}) {
             let title = title.lines().next().unwrap_or("").trim().trim_matches(['"', '\'', '.', '*']).trim();
             if !title.is_empty() {
                 store::rename_meeting(&db, meeting_id, title)?;
@@ -382,7 +386,7 @@ mod tests {
     #[test]
     #[ignore]
     fn synthetic_notes_on_a_real_model() {
-        let model = std::path::PathBuf::from(std::env::var("LLM_MODEL").expect("set LLM_MODEL"));
+        let model = crate::llm::Model::Local(std::path::PathBuf::from(std::env::var("LLM_MODEL").expect("set LLM_MODEL")));
         let state = llm::LlmState::default();
         let segs = synthetic();
         let mut names = HashMap::new();

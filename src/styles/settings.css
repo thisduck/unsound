@@ -507,6 +507,17 @@
   color: var(--faint);
 }
 
+/* A selected cloud model's data rules, attached to the picker above it. */
+.pref-row + .pref-row.pref-note {
+  border-top: none;
+  padding-top: 0;
+  min-height: 0;
+}
+
+.pref-note .alert {
+  flex: 1;
+}
+
 .progress {
   display: flex;
   align-items: center;

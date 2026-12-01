@@ -33,6 +33,9 @@ export interface ModelInfo {
   engine?: "whisper" | "parakeet" | "moonshine";
   /// Spoken languages a speech model can transcribe; empty = any.
   supportedLanguages?: string[];
+  /// Hosted models only: who runs them (e.g. "fireworks"). `downloaded` is
+  /// true once that provider's API key is saved.
+  provider?: string;
 }
 
 export interface PermissionStatus {

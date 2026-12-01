@@ -16,6 +16,7 @@ import { openPermissions } from "./permissionsModel";
 import { PrefCard, PrefCheck, PrefGroup, PrefRow } from "./sections";
 import { Icon, useConfirm } from "./ui";
 import { languageNote } from "./speech";
+import { backendPolicy, DataPolicyNote, modelPolicy } from "./dataPolicies";
 
 const JIRA_TOKEN = "jira-api-token";
 const ENDPOINT_KEY = "assistant-endpoint-key";
@@ -116,7 +117,7 @@ function ModelSection({
             value={backend}
             onChange={(e) => patch({ backend: e.target.value })}
           >
-            <option value="local">This Mac (downloaded model)</option>
+            <option value="local">A model from your library</option>
             <option value="claude" disabled={!clis.claude}>
               Your Claude subscription{clis.claude ? "" : " (needs Claude Code)"}
             </option>
@@ -128,33 +129,37 @@ function ModelSection({
             <option value="compatible">Another provider (Fireworks, Groq, Ollama…)</option>
           </select>
         </PrefRow>
+        <DataPolicyNote policy={backendPolicy(backend)} />
 
         {backend === "local" && (
-          <PrefRow
-            label="Local model"
-            desc={
-              recommended.some((m) => !m.downloaded)
-                ? `Bigger models write better drafts. Try ${recommended
-                    .slice(0, 3)
-                    .map((m) => m.name)
-                    .join(", ")} from Models.`
-                : "Bigger models write better drafts."
-            }
-          >
-            <select
-              className="select"
-              aria-label="Local model"
-              value={s.localModel}
-              onChange={(e) => patch({ localModel: e.target.value })}
+          <>
+            <PrefRow
+              label="Model"
+              desc={
+                recommended.some((m) => !m.downloaded)
+                  ? `Bigger models write better drafts. Try ${recommended
+                      .slice(0, 3)
+                      .map((m) => m.name)
+                      .join(", ")} from Models.`
+                  : "Bigger models write better drafts."
+              }
             >
-              <option value="">Automatic (best downloaded)</option>
-              {llms.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name}
-                </option>
-              ))}
-            </select>
-          </PrefRow>
+              <select
+                className="select"
+                aria-label="Assistant model"
+                value={s.localModel}
+                onChange={(e) => patch({ localModel: e.target.value })}
+              >
+                <option value="">Automatic (best downloaded)</option>
+                {llms.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name}
+                  </option>
+                ))}
+              </select>
+            </PrefRow>
+            <DataPolicyNote policy={modelPolicy(llms.find((m) => m.id === s.localModel))} />
+          </>
         )}
 
         {(backend === "claude" || backend === "codex") && (
@@ -1063,6 +1068,7 @@ export function MeetingsSection({ models, onError }: { models: ModelInfo[]; onEr
               )}
             </select>
           </PrefRow>
+          <DataPolicyNote policy={modelPolicy(llms.find((m) => m.id === s.summaryModel))} />
           <PrefRow label="Speaker detection" desc="Tells the other people on the call apart.">
             <select
               className="select"

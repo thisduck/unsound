@@ -233,12 +233,12 @@ fn start(app: &AppHandle, opts: StartOptions, vad_path: PathBuf) -> Result<(), S
     // Background notes: detached; it exits on `stop` and the final summary
     // waits for any extraction in flight (LLM turn).
     if let Some(llm) = opts.llm_model.clone().filter(|m| !m.is_empty()) {
-        if let Ok(path) = models::downloaded_model_path(app, &llm) {
+        if let Ok(model) = models::llm_model(app, &llm) {
             let app = app.clone();
             let stop = stop.clone();
             let depth = depth.clone();
             let meeting_id = opts.meeting_id.clone();
-            std::thread::spawn(move || run_notes(app, meeting_id, path, stop, depth));
+            std::thread::spawn(move || run_notes(app, meeting_id, model, stop, depth));
         }
     }
     // Who is on the call, from the call app's participant list (read only).
@@ -1644,7 +1644,7 @@ pub(crate) fn apply_dictionary(text: &str, dict: &[(String, String)]) -> String 
 fn run_notes(
     app: AppHandle,
     meeting_id: String,
-    model: PathBuf,
+    model: crate::llm::Model,
     stop: Arc<AtomicBool>,
     depth: Arc<AtomicI64>,
 ) {

@@ -1264,7 +1264,7 @@ mod tests {
     #[test]
     #[ignore]
     fn real_plan_and_draft() {
-        let model = std::path::PathBuf::from(std::env::var("LLM_MODEL").expect("set LLM_MODEL"));
+        let model = crate::llm::Model::Local(std::path::PathBuf::from(std::env::var("LLM_MODEL").expect("set LLM_MODEL")));
         let state = crate::llm::LlmState::default();
         let transcript = "<transcript>\n[0:12] Priya: Users on Safari get logged out every time they refresh. We traced it to the session cookie missing SameSite equals None.\n[0:25] Marcus: I can take that. It's a one-line fix but we need to test it on Safari 17 and 18.\n[0:33] Me: Great, Marcus, can you have it in by Thursday?\n[0:37] Marcus: Thursday works.\n[0:44] Priya: Support has fourteen tickets about it this week.\n[1:35] Me: Priya, can you pull the enterprise numbers for the last two quarters by Monday?\n</transcript>\n";
         let header = "Meeting: Weekly sync\nSpeakers: Speaker 1 = Priya, Speaker 2 = Marcus\n";

@@ -47,6 +47,10 @@ pub struct ModelInfo {
     /// language the app offers. Speech is routed elsewhere for the rest.
     #[serde(default)]
     pub supported_languages: Vec<String>,
+    /// Hosted models only: the provider that runs them (see `cloud.rs`).
+    /// They count as downloaded once its API key is saved.
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -137,6 +141,7 @@ pub(crate) fn builtin_registry() -> Vec<ModelInfo> {
         files: vec![],
         engine: SttEngine::Whisper,
         supported_languages: vec![],
+        provider: None,
     };
     // Parakeet TDT (NVIDIA, CC-BY-4.0) as a Q8_0 GGUF for transcribe.cpp.
     let parakeet = |id: &str, name: &str, url: &str, size: u64, desc: &str, languages: &str, codes: &[&str]| ModelInfo {
@@ -166,6 +171,7 @@ pub(crate) fn builtin_registry() -> Vec<ModelInfo> {
         files: files.iter().map(|s| s.to_string()).collect(),
         engine: SttEngine::Moonshine,
         supported_languages: vec!["en".into()],
+        provider: None,
     };
     const WHISPER_LANGS: &str = "Multilingual · ~99 languages";
     const EN_ONLY: &str = "English only";
@@ -626,6 +632,9 @@ pub fn model_path(app: &AppHandle, info: &ModelInfo) -> Result<PathBuf, String> 
 }
 
 fn is_downloaded(app: &AppHandle, info: &ModelInfo) -> bool {
+    if let Some(provider) = &info.provider {
+        return crate::cloud::has_key(provider);
+    }
     let Ok(base) = model_path(app, info) else {
         return false;
     };
@@ -636,8 +645,30 @@ fn is_downloaded(app: &AppHandle, info: &ModelInfo) -> bool {
     }
 }
 
+/// A hosted model's registry entry.
+fn cloud_info(m: &crate::cloud::CloudModel) -> ModelInfo {
+    ModelInfo {
+        id: m.id.into(),
+        name: m.name.into(),
+        kind: ModelKind::Llm,
+        url: String::new(),
+        filename: String::new(),
+        size_bytes: 0,
+        description: m.description.into(),
+        languages: m.languages.into(),
+        recommended: false,
+        custom: false,
+        downloaded: false,
+        files: vec![],
+        engine: SttEngine::Whisper,
+        supported_languages: vec![],
+        provider: Some(m.provider.into()),
+    }
+}
+
 pub fn all_models(app: &AppHandle) -> Result<Vec<ModelInfo>, String> {
     let mut models = builtin_registry();
+    models.extend(crate::cloud::MODELS.iter().map(cloud_info));
     models.extend(load_custom_models(app)?);
     for m in &mut models {
         m.downloaded = is_downloaded(app, m);
@@ -653,9 +684,25 @@ pub fn find_model(app: &AppHandle, id: &str) -> Result<ModelInfo, String> {
         .ok_or_else(|| format!("unknown model id: {id}"))
 }
 
+/// The language model `id` names: a downloaded GGUF, or a hosted model whose
+/// provider key is saved.
+pub fn llm_model(app: &AppHandle, id: &str) -> Result<crate::llm::Model, String> {
+    if let Some(m) = crate::cloud::find(id) {
+        if !crate::cloud::has_key(m.provider) {
+            let provider = crate::cloud::provider(m.provider).map_or(m.provider, |p| p.name);
+            return Err(format!("add your {provider} API key in Settings → Models to use {}", m.name));
+        }
+        return Ok(crate::llm::Model::Cloud(m));
+    }
+    downloaded_model_path(app, id).map(crate::llm::Model::Local)
+}
+
 /// Resolve the on-disk path of a downloaded model, erroring if it is missing.
 pub fn downloaded_model_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
     let info = find_model(app, id)?;
+    if info.provider.is_some() {
+        return Err(format!("'{}' runs in the cloud and has no file on this Mac", info.name));
+    }
     if !is_downloaded(app, &info) {
         return Err(format!("model '{}' is not downloaded yet", info.name));
     }
@@ -692,6 +739,7 @@ pub fn add_custom(app: &AppHandle, name: String, kind: ModelKind, url: String) -
         files: vec![],
         engine: SttEngine::Whisper,
         supported_languages: vec![],
+        provider: None,
     };
     customs.push(info.clone());
     save_custom_models(app, &customs)?;
@@ -700,6 +748,9 @@ pub fn add_custom(app: &AppHandle, name: String, kind: ModelKind, url: String) -
 
 pub fn delete_model_file(app: &AppHandle, id: &str) -> Result<(), String> {
     let info = find_model(app, id)?;
+    if info.provider.is_some() {
+        return Err(format!("'{}' runs in the cloud; remove its API key instead", info.name));
+    }
     let path = model_path(app, &info)?;
     if path.exists() {
         // Bundle models are a directory; single-file models are a file.
@@ -737,6 +788,9 @@ async fn download_inner(app: &AppHandle, id: &str) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
 
     let info = find_model(app, id)?;
+    if info.provider.is_some() {
+        return Err(format!("'{}' runs in the cloud: add its API key instead of downloading it", info.name));
+    }
 
     // Multi-file bundle (e.g. Moonshine): download each file into the per-id
     // directory, reporting cumulative progress against the model's total size.
