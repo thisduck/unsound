@@ -483,6 +483,11 @@ pub fn stop(state: &SysCaptureState) -> Result<CaptureResult, String> {
 /// Write mono f32 samples to a 16-bit PCM WAV — a listenable artifact for
 /// verifying capture independently of transcription.
 pub fn write_wav_16(path: &Path, samples: &[f32], sample_rate: u32) -> Result<(), String> {
+    std::fs::write(path, wav_16(samples, sample_rate)).map_err(|e| e.to_string())
+}
+
+/// Mono f32 samples as a 16-bit PCM WAV file's bytes.
+pub fn wav_16(samples: &[f32], sample_rate: u32) -> Vec<u8> {
     let data_size = (samples.len() * 2) as u32;
     let byte_rate = sample_rate * 2; // mono, 16-bit
     let mut buf = Vec::with_capacity(44 + data_size as usize);
@@ -503,7 +508,7 @@ pub fn write_wav_16(path: &Path, samples: &[f32], sample_rate: u32) -> Result<()
         let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
         buf.extend_from_slice(&v.to_le_bytes());
     }
-    std::fs::write(path, buf).map_err(|e| e.to_string())
+    buf
 }
 
 #[cfg(test)]

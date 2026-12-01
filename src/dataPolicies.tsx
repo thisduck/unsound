@@ -1,7 +1,7 @@
 import { ModelInfo } from "./api";
 import { Icon } from "./ui";
 
-/// What happens to text sent to a model that doesn't run on this Mac:
+/// What happens to text or audio sent to a model that doesn't run on this Mac:
 /// whether the provider trains on it and how long it keeps it, summarized
 /// from each provider's own documentation. Re-check and update the date when
 /// adding a provider or when their terms change.
@@ -13,24 +13,43 @@ export interface DataPolicy {
   retention: string;
 }
 
-/// Hosted models in the library, by `ModelInfo.provider`.
-const PROVIDERS: Record<string, DataPolicy> = {
+/// Hosted models in the library, by `ModelInfo.provider` and what is sent:
+/// text to language models, a dictation's audio to speech models.
+const PROVIDERS: Record<string, { llm?: DataPolicy; stt?: DataPolicy }> = {
   fireworks: {
-    who: "Fireworks",
-    training: "Doesn't train on your text.",
-    retention:
-      "Keeps no copy of prompts or replies for these open models: they exist only in memory while a request runs (a prompt cache can hold them for a few minutes). It logs usage such as token counts, and may keep data where the law requires it or to stop abuse.",
+    llm: {
+      who: "Fireworks",
+      training: "Doesn't train on your text.",
+      retention:
+        "Keeps no copy of prompts or replies for these open models: they exist only in memory while a request runs (a prompt cache can hold them for a few minutes). It logs usage such as token counts, and may keep data where the law requires it or to stop abuse.",
+    },
+  },
+  groq: {
+    stt: {
+      who: "Groq",
+      training: "Doesn't train on your audio or transcripts.",
+      retention:
+        "Doesn't store them by default, but may keep logs up to 30 days to fix problems or stop abuse. Turn on zero data retention in your Groq console to prevent that.",
+    },
+  },
+  openai: {
+    stt: {
+      who: "OpenAI transcription",
+      training: "Doesn't train on API data unless your organization opts in.",
+      retention: "Keeps no logs for transcription: neither the audio nor the transcript is stored.",
+    },
+    llm: {
+      who: "OpenAI API",
+      training: "Doesn't train on API data unless your organization opts in.",
+      retention:
+        "Keeps prompts and replies up to 30 days to check for abuse. Zero retention needs OpenAI's approval.",
+    },
   },
 };
 
 /// The assistant's other places to run, by `AssistantSettings.backend`.
-const ASSISTANT_BACKENDS: Record<string, DataPolicy> = {
-  openai: {
-    who: "OpenAI API",
-    training: "Doesn't train on API data unless your organization opts in.",
-    retention:
-      "Keeps prompts and replies up to 30 days to check for abuse. Zero retention needs OpenAI's approval.",
-  },
+const ASSISTANT_BACKENDS: Record<string, DataPolicy | undefined> = {
+  openai: PROVIDERS.openai.llm,
   anthropic: {
     who: "Anthropic API",
     training: "Doesn't train on API data without your permission.",
@@ -57,7 +76,7 @@ const ASSISTANT_BACKENDS: Record<string, DataPolicy> = {
 };
 
 export const modelPolicy = (m?: ModelInfo): DataPolicy | undefined =>
-  m?.provider ? PROVIDERS[m.provider] : undefined;
+  m?.provider ? PROVIDERS[m.provider]?.[m.kind === "stt" ? "stt" : "llm"] : undefined;
 
 export const backendPolicy = (backend: string): DataPolicy | undefined => ASSISTANT_BACKENDS[backend];
 

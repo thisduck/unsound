@@ -646,29 +646,41 @@ fn is_downloaded(app: &AppHandle, info: &ModelInfo) -> bool {
 }
 
 /// A hosted model's registry entry.
-fn cloud_info(m: &crate::cloud::CloudModel) -> ModelInfo {
+fn cloud_info(
+    kind: ModelKind,
+    id: &str,
+    name: &str,
+    description: &str,
+    languages: &str,
+    provider: &str,
+) -> ModelInfo {
     ModelInfo {
-        id: m.id.into(),
-        name: m.name.into(),
-        kind: ModelKind::Llm,
+        id: id.into(),
+        name: name.into(),
+        kind,
         url: String::new(),
         filename: String::new(),
         size_bytes: 0,
-        description: m.description.into(),
-        languages: m.languages.into(),
+        description: description.into(),
+        languages: languages.into(),
         recommended: false,
         custom: false,
         downloaded: false,
         files: vec![],
         engine: SttEngine::Whisper,
         supported_languages: vec![],
-        provider: Some(m.provider.into()),
+        provider: Some(provider.into()),
     }
 }
 
 pub fn all_models(app: &AppHandle) -> Result<Vec<ModelInfo>, String> {
     let mut models = builtin_registry();
-    models.extend(crate::cloud::MODELS.iter().map(cloud_info));
+    models.extend(crate::cloud::SPEECH_MODELS.iter().map(|m| {
+        cloud_info(ModelKind::Stt, m.id, m.name, m.description, m.languages, m.provider)
+    }));
+    models.extend(crate::cloud::MODELS.iter().map(|m| {
+        cloud_info(ModelKind::Llm, m.id, m.name, m.description, m.languages, m.provider)
+    }));
     models.extend(load_custom_models(app)?);
     for m in &mut models {
         m.downloaded = is_downloaded(app, m);

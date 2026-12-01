@@ -251,6 +251,10 @@ fn transcribe_take(
     samples: &[f32],
     initial_prompt: Option<&str>,
 ) -> Result<String, String> {
+    // Hosted models hear every language, so nothing is routed or detected.
+    if let Some(m) = cloud::find_speech(models::migrate_id(model_id)) {
+        return cloud::transcribe(m, samples, language, initial_prompt);
+    }
     let (mut engine, language) = asr::resolve_for_take(app, model_id, language, samples)?;
     let st = app.state::<AppState>();
     asr::transcribe_text(asr::Caches::of(&st), &mut engine, samples, language.as_deref(), initial_prompt)
@@ -968,11 +972,12 @@ fn set_meeting_settings(app: AppHandle, meetings: settings::MeetingSettings) -> 
 }
 
 /// Secrets the settings UI may write (never read back — only "is it set?").
-const SECRET_KEYS: [&str; 5] = [
+const SECRET_KEYS: [&str; 6] = [
     tools::jira::TOKEN_KEY,
     settings::ENDPOINT_KEY,
     settings::OPENAI_KEY,
     settings::FIREWORKS_KEY,
+    settings::GROQ_KEY,
     settings::ANTHROPIC_KEY,
 ];
 

@@ -4,8 +4,32 @@ import { Icon, useConfirm } from "./ui";
 import { supportedLanguageNames } from "./speech";
 import { DataPolicyNote, modelPolicy } from "./dataPolicies";
 
-/// Keychain entry for the hosted models' provider (see `cloud.rs`).
-const FIREWORKS_KEY = "fireworks-api-key";
+/// Providers of the hosted models (see `cloud.rs`): their Keychain entry and
+/// what each is used for.
+const CLOUD_PROVIDERS: { id: string; name: string; key: string; signup: string; hint: string; shared?: string }[] = [
+  {
+    id: "fireworks",
+    name: "Fireworks",
+    key: "fireworks-api-key",
+    signup: "Create one at fireworks.ai, under API Keys.",
+    hint: "Cleanup, meeting notes and the assistant, without using this Mac's memory. Text is sent to Fireworks; audio stays on this Mac.",
+  },
+  {
+    id: "groq",
+    name: "Groq",
+    key: "groq-api-key",
+    signup: "Create one at console.groq.com, under API Keys.",
+    hint: "Dictation speech, without downloading a model. Each take's audio is sent to Groq. Meetings always transcribe on this Mac.",
+  },
+  {
+    id: "openai",
+    name: "OpenAI",
+    key: "openai-api-key",
+    signup: "Create one at platform.openai.com, under API keys.",
+    shared: "The assistant's OpenAI option uses it too.",
+    hint: "Dictation speech, cleanup and meeting notes. Each take's audio and the text are sent to OpenAI. Meetings always transcribe on this Mac.",
+  },
+];
 
 /* ── layout helpers shared by settings, onboarding and meeting setup ── */
 
@@ -834,7 +858,6 @@ export function ModelLibrary({
     });
   };
 
-  const cloud = models.filter((m) => m.provider);
 
   return (
     <>
@@ -857,32 +880,45 @@ export function ModelLibrary({
           </PrefGroup>
         );
       })}
-      {!compact && cloud.length > 0 && (
-        <PrefGroup
-          title="Cloud models"
-          hint="Run on Fireworks instead of this Mac: nothing to download and no memory used. Dictation text and meeting transcripts are sent to Fireworks; audio stays on this Mac."
-        >
-          <PrefCard>
-            <ProviderKeyRow saved={cloud.some((m) => m.downloaded)} onChanged={onChanged} onError={onError} />
-            {cloud.map((m) => (
-              <ModelRow key={m.id} model={m} onDownload={start} />
-            ))}
-            <DataPolicyNote policy={modelPolicy(cloud[0])} />
-          </PrefCard>
-        </PrefGroup>
-      )}
+      {!compact &&
+        CLOUD_PROVIDERS.map((p) => {
+          const list = models.filter((m) => m.provider === p.id);
+          if (list.length === 0) return null;
+          // One note per kind offered: a provider can treat audio and text differently.
+          const kinds = [...new Set(list.map((m) => m.kind))];
+          return (
+            <PrefGroup key={p.id} title={`Cloud: ${p.name}`} hint={p.hint}>
+              <PrefCard>
+                <ProviderKeyRow
+                  provider={p}
+                  saved={list.some((m) => m.downloaded)}
+                  onChanged={onChanged}
+                  onError={onError}
+                />
+                {list.map((m) => (
+                  <ModelRow key={m.id} model={m} onDownload={start} />
+                ))}
+                {kinds.map((k) => (
+                  <DataPolicyNote key={k} policy={modelPolicy(list.find((m) => m.kind === k))} />
+                ))}
+              </PrefCard>
+            </PrefGroup>
+          );
+        })}
       {dialog}
     </>
   );
 }
 
-/// The Fireworks API key, kept in the Keychain. Saving it makes the cloud
-/// models available everywhere a model is chosen.
+/// A provider's API key, kept in the Keychain. Saving it makes its models
+/// available everywhere a model is chosen.
 function ProviderKeyRow({
+  provider,
   saved,
   onChanged,
   onError,
 }: {
+  provider: (typeof CLOUD_PROVIDERS)[number];
   saved: boolean;
   onChanged: () => void;
   onError: (msg: string | null) => void;
@@ -891,7 +927,7 @@ function ProviderKeyRow({
   const store = async (key: string) => {
     onError(null);
     try {
-      await api.setSecret(FIREWORKS_KEY, key);
+      await api.setSecret(provider.key, key);
       setValue("");
       onChanged();
     } catch (e) {
@@ -900,13 +936,13 @@ function ProviderKeyRow({
   };
   return (
     <PrefRow
-      label="Fireworks API key"
-      desc={saved ? "Saved in your Keychain." : "Create one at fireworks.ai, under API Keys."}
+      label={`${provider.name} API key`}
+      desc={[saved ? "Saved in your Keychain." : provider.signup, provider.shared].filter(Boolean).join(" ")}
     >
       <input
         className="input wide"
         type="password"
-        aria-label="Fireworks API key"
+        aria-label={`${provider.name} API key`}
         value={value}
         placeholder={saved ? "••••••••" : "Paste key"}
         onChange={(e) => setValue(e.target.value)}

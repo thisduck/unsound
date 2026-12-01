@@ -17,7 +17,7 @@ export function MeetingSetup({ models, onModelsChanged }: Props) {
     models.find((m) => m.kind === "stt" && m.recommended) ?? models.find((m) => m.kind === "stt");
   const recLlm =
     models.find((m) => m.kind === "llm" && m.recommended) ?? models.find((m) => m.kind === "llm");
-  const sttModel = models.find((m) => m.kind === "stt" && m.downloaded) ?? recStt;
+  const sttModel = models.find((m) => m.kind === "stt" && m.downloaded && !m.provider) ?? recStt;
   const llmModel = models.find((m) => m.kind === "llm" && m.downloaded) ?? recLlm;
   const vad = models.find((m) => m.id === "vad-silero");
   // CAM++ ("diarize-embedding") is fast and the most accurate on real calls.

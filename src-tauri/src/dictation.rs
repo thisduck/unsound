@@ -86,6 +86,11 @@ pub fn start(
     stop(app);
     let st = app.state::<AppState>();
     let selection = asr::Selection::load(app, &model_id)?;
+    // A hosted model only hears the finished take: previews would send the
+    // audio again every second.
+    if selection.info.provider.is_some() {
+        return Ok(());
+    }
     // A Whisper model detects with itself; a model with only some languages
     // with the fallback Whisper model, when there is one.
     let detect_with = match language {

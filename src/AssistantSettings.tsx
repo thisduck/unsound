@@ -982,7 +982,7 @@ export function MeetingsSection({ models, onError }: { models: ModelInfo[]; onEr
   };
 
   if (!s) return null;
-  const stts = models.filter((m) => m.kind === "stt" && m.downloaded);
+  const stts = models.filter((m) => m.kind === "stt" && m.downloaded && !m.provider);
   const llms = models.filter((m) => m.kind === "llm" && m.downloaded);
   const embs = models.filter((m) => m.kind === "diarize" && m.id !== "diarize-segmentation" && m.downloaded);
   // "" means the default speaker model (CAM++).
@@ -1011,7 +1011,7 @@ export function MeetingsSection({ models, onError }: { models: ModelInfo[]; onEr
     <>
       <PrefGroup title="Models" hint="Download more in Models.">
         <PrefCard>
-          <PrefRow label="Speech model" desc="Turns the call into a transcript.">
+          <PrefRow label="Speech model" desc="Turns the call into a transcript, always on this Mac.">
             <select
               className="select"
               aria-label="Meeting speech model"

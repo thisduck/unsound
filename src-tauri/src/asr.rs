@@ -107,6 +107,9 @@ pub fn resolve(app: &AppHandle, model_id: &str) -> Result<Engine, String> {
 /// Load the model and compile its GPU kernels ahead of the first take.
 pub fn warm(app: &AppHandle, model_id: &str) -> Result<(), String> {
     let info = models::find_model(app, model_id)?;
+    if info.provider.is_some() {
+        return Ok(());
+    }
     let path = models::downloaded_model_path(app, model_id)?;
     let st = app.state::<AppState>();
     match info.engine {

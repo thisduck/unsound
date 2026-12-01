@@ -1206,13 +1206,16 @@ mod tests {
     /// Dictation cleanup on each hosted model: the same prompt as local
     /// cleanup, streamed, with a style's lowercase applied. Uses the e2e
     /// Keychain so the app's own key is untouched:
-    /// `FIREWORKS_API_KEY=… cargo test --features automation --lib -- --ignored cloud_cleanup --nocapture`
+    /// `FIREWORKS_API_KEY=… OPENAI_API_KEY=… cargo test --features automation --lib -- --ignored cloud_cleanup --nocapture`
     #[cfg(feature = "automation")]
     #[test]
     #[ignore]
     fn cloud_cleanup_cleans_and_streams() {
-        let key = std::env::var("FIREWORKS_API_KEY").expect("set FIREWORKS_API_KEY");
-        crate::secrets::set(crate::settings::FIREWORKS_KEY, &key).unwrap();
+        let keys = [("FIREWORKS_API_KEY", crate::settings::FIREWORKS_KEY), ("OPENAI_API_KEY", crate::settings::OPENAI_KEY)];
+        for (var, keychain) in keys {
+            let key = std::env::var(var).unwrap_or_else(|_| panic!("set {var}"));
+            crate::secrets::set(keychain, &key).unwrap();
+        }
         let lowercase = Style {
             id: "casual".into(),
             name: "casual".into(),
@@ -1236,7 +1239,9 @@ mod tests {
                 }
             }
         }
-        crate::secrets::delete(crate::settings::FIREWORKS_KEY).unwrap();
+        for (_, keychain) in keys {
+            crate::secrets::delete(keychain).unwrap();
+        }
     }
 
     /// The cost measured at load must predict a real context's GPU memory, or

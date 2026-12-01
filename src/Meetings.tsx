@@ -104,10 +104,12 @@ export function Meetings({ stt, llm, language, models, onModelsChanged, onActiva
   const toggleRef = useRef<() => void>(() => {});
   const startRef = useRef<() => void>(() => {});
 
-  const sttModels = models.filter((m) => m.kind === "stt" && m.downloaded);
+  // Meetings transcribe on this Mac; cloud speech models are for dictation.
+  const sttModels = models.filter((m) => m.kind === "stt" && m.downloaded && !m.provider);
   const llmModels = models.filter((m) => m.kind === "llm" && m.downloaded);
   const embModels = models.filter((m) => m.kind === "diarize" && m.id !== "diarize-segmentation" && m.downloaded);
-  const meetStt = sttModels.find((m) => m.id === meetPrefs.speechModel) ?? stt ?? sttModels[0];
+  const meetStt =
+    sttModels.find((m) => m.id === meetPrefs.speechModel) ?? sttModels.find((m) => m.id === stt?.id) ?? sttModels[0];
   const meetLlm = llmModels.find((m) => m.id === meetPrefs.summaryModel) ?? llm ?? llmModels[0];
   summaryModelRef.current = meetLlm?.id;
   const meetEmbId = (embModels.find((m) => m.id === meetPrefs.embeddingModel) ?? embModels.find((m) => m.id === "diarize-embedding") ?? embModels[0])?.id;
