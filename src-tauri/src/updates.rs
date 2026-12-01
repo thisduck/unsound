@@ -207,23 +207,48 @@ pub async fn install_app_update(app: AppHandle) -> Result<(), String> {
         }
         let _reservation = Reservation;
         prepared.update.install(bytes).map_err(|e| e.to_string())?;
-        // Tauri's restart() spawns the binary directly, and macOS leaves that
-        // process in the background. `open -n` launches the bundle through
-        // LaunchServices, so the new version comes forward. It starts before this
-        // process exits, so exit cleanup cannot delay the relaunch.
+        #[cfg(not(target_os = "macos"))]
+        app.restart();
         #[cfg(target_os = "macos")]
-        std::process::Command::new("open")
-            .arg("-n")
-            .arg(&bundle)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        app.exit(0);
-        std::thread::sleep(Duration::MAX);
-        Ok(())
+        {
+            relaunch_after_exit(&bundle)?;
+            app.exit(0);
+            std::thread::sleep(Duration::MAX);
+            Ok(())
+        }
     })
     .await
     .map_err(|e| e.to_string())?
 }
+
+/// Tauri's restart() spawns the binary directly, and macOS leaves that process
+/// in the background. A detached helper instead opens the bundle through
+/// LaunchServices, which brings the new version forward. The helper waits for
+/// this process to exit so two instances never compete for shortcuts and the
+/// tray, but gives up waiting after 10 seconds so a stalled exit still relaunches.
+#[cfg(target_os = "macos")]
+fn relaunch_after_exit(bundle: &std::path::Path) -> Result<(), String> {
+    if !bundle.join("Contents/Info.plist").is_file() {
+        return Err("The updated app is missing. Reopen unsound from Applications.".into());
+    }
+    std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(RELAUNCH_SCRIPT)
+        .arg("sh")
+        .arg(std::process::id().to_string())
+        .arg(bundle)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("Could not relaunch unsound: {e}"))
+}
+
+#[cfg(target_os = "macos")]
+const RELAUNCH_SCRIPT: &str = r#"i=0
+while [ "$i" -lt 100 ] && kill -0 "$1" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+exec open -n "$2""#;
 
 #[cfg(test)]
 mod tests {
