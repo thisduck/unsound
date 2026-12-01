@@ -169,7 +169,7 @@ pub fn app_update_blocker(app: AppHandle) -> Result<Option<String>, String> {
 pub async fn install_app_update(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(target_os = "macos")]
-        {
+        let bundle = {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let bundle = exe
                 .ancestors()
@@ -178,7 +178,8 @@ pub async fn install_app_update(app: AppHandle) -> Result<(), String> {
             if bundle.extension().and_then(|v| v.to_str()) != Some("app") {
                 return Err("Install a release in Applications before updating.".into());
             }
-        }
+            bundle.to_path_buf()
+        };
         let state = app.state::<Updates>();
         let prepared = state
             .prepared
@@ -197,7 +198,7 @@ pub async fn install_app_update(app: AppHandle) -> Result<(), String> {
             *gate = true;
         }
         // Restore capture on any installation error or unwinding. On success,
-        // keep it reserved until the process is replaced.
+        // keep it reserved until the process exits.
         struct Reservation;
         impl Drop for Reservation {
             fn drop(&mut self) {
@@ -206,7 +207,19 @@ pub async fn install_app_update(app: AppHandle) -> Result<(), String> {
         }
         let _reservation = Reservation;
         prepared.update.install(bytes).map_err(|e| e.to_string())?;
-        app.restart();
+        // Tauri's restart() spawns the binary directly, and macOS leaves that
+        // process in the background. `open -n` launches the bundle through
+        // LaunchServices, so the new version comes forward. It starts before this
+        // process exits, so exit cleanup cannot delay the relaunch.
+        #[cfg(target_os = "macos")]
+        std::process::Command::new("open")
+            .arg("-n")
+            .arg(&bundle)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        app.exit(0);
+        std::thread::sleep(Duration::MAX);
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())?
