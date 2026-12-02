@@ -495,6 +495,7 @@ mod reliability_tests {
             pending.insert(id.into(), RecordedTake {
                 samples: state.last_recording.lock().unwrap().clone(),
                 language: Some(language.into()),
+                stretches: None,
             });
         }
         // The shared replay buffer now holds the second take. The queued

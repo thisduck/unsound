@@ -7,13 +7,16 @@
 //!    Whisper's own detection — a second full encoder pass that roughly
 //!    doubles the time on a short take — and, for a model with only some
 //!    languages (Parakeet), so speech in others goes to Whisper.
-//! The final, authoritative transcription + cleanup still happens once at stop.
+//!  • **stretches**: once the engine is settled, each stretch of speech that
+//!    ends in a pause is transcribed for good, so at stop only the audio after
+//!    the last pause is left to transcribe (see `Stretches`).
+//! Cleanup still happens once at stop.
 
 use crate::{asr, audio, stt, AppState};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -32,12 +35,25 @@ const DETECT_RETRY_MS: u64 = 1000;
 const VOICED_FRAME: usize = 480;
 const VOICED_RMS: f32 = 0.01;
 const TICK_MS: u64 = 100;
+/// A stretch ends in a pause this long, cut in its middle, so both stretches
+/// keep some silence at the edge. About a sentence break; pauses inside a
+/// sentence run near 200 ms.
+const PAUSE_MS: usize = 300;
+/// A stretch holds at least this much audio: a short one costs a whole
+/// engine pass (Whisper pads to 30 s) and loses context across the cut.
+const MIN_STRETCH_SECS: f32 = 3.0;
+/// How often to look for a new pause.
+const CUT_POLL_MS: u64 = 300;
+/// The longest the final pass waits for a stretch still being transcribed.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Completed takes own their audio and detected language until their turn in
 /// the processing queue. A later recording must never replace either one.
 pub struct RecordedTake {
     pub samples: Vec<f32>,
     pub language: Option<String>,
+    /// What was transcribed while it recorded, when anything was.
+    pub stretches: Option<Arc<Stretches>>,
 }
 
 #[derive(Default)]
@@ -53,6 +69,101 @@ impl PendingTakes {
     }
 }
 
+/// A take's speech up to its last pause, transcribed while it recorded with
+/// the engine and language the final pass uses. Owned by the take, so a stretch
+/// still in flight when it ends is waited for rather than lost.
+#[derive(Default)]
+pub struct Stretches {
+    state: Mutex<StretchState>,
+    landed: Condvar,
+}
+
+#[derive(Default)]
+struct StretchState {
+    /// Samples (16 kHz) before this are transcribed.
+    cut: usize,
+    text: Vec<String>,
+    busy: bool,
+    /// The take ended, or a stretch failed: start no more.
+    closed: bool,
+}
+
+impl Stretches {
+    /// Claim the next stretch; returns where it starts.
+    fn begin(&self) -> Option<usize> {
+        let mut s = self.state.lock().unwrap();
+        if s.closed || s.busy {
+            return None;
+        }
+        s.busy = true;
+        Some(s.cut)
+    }
+
+    /// Land the claimed stretch, which ends at `end`. On failure the final
+    /// pass hears that audio instead, and no more stretches start.
+    fn land(&self, end: usize, text: Result<String, String>) {
+        let mut s = self.state.lock().unwrap();
+        match text {
+            Ok(t) => {
+                if !t.is_empty() {
+                    s.text.push(t);
+                }
+                s.cut = end;
+            }
+            Err(e) => {
+                eprintln!("[dictation] stretch failed, leaving it to the final pass: {e}");
+                s.closed = true;
+            }
+        }
+        s.busy = false;
+        self.landed.notify_all();
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap().closed = true;
+    }
+
+    fn cut(&self) -> usize {
+        self.state.lock().unwrap().cut
+    }
+
+    fn text(&self) -> String {
+        self.state.lock().unwrap().text.join(" ")
+    }
+
+    /// Where the transcribed audio ends and what it said, once a stretch in
+    /// flight has landed.
+    pub fn settle(&self) -> (usize, String) {
+        let s = self.state.lock().unwrap();
+        let (s, _) = self.landed.wait_timeout_while(s, SETTLE_TIMEOUT, |s| s.busy).unwrap();
+        // Timed out: what has landed is still consistent; the rest is the tail.
+        (s.cut, s.text.join(" "))
+    }
+}
+
+/// Where the stretch starting at `from` ends: in the middle of the first pause
+/// of `PAUSE_MS` after at least `MIN_STRETCH_SECS` of audio holding speech.
+fn next_cut(samples: &[f32], from: usize) -> Option<usize> {
+    let rate = audio::WHISPER_SAMPLE_RATE as usize;
+    let pause_frames = PAUSE_MS * rate / 1000 / VOICED_FRAME;
+    let min_len = (MIN_STRETCH_SECS * rate as f32) as usize;
+    let mut quiet = 0;
+    let mut voiced = false;
+    for (i, frame) in samples.get(from..)?.chunks_exact(VOICED_FRAME).enumerate() {
+        if is_voiced(frame) {
+            voiced = true;
+            quiet = 0;
+            continue;
+        }
+        quiet += 1;
+        let pause_start = from + (i + 1 - quiet) * VOICED_FRAME;
+        if quiet == pause_frames && voiced && pause_start - from >= min_len {
+            return Some(pause_start + pause_frames * VOICED_FRAME / 2);
+        }
+    }
+    None
+}
+
 #[derive(Default)]
 pub struct LiveState {
     active: Mutex<Option<Handle>>,
@@ -62,16 +173,30 @@ struct Handle {
     stop: Arc<AtomicBool>,
     /// Owned by this take, including after its worker has been stopped.
     detected: Arc<Mutex<Option<String>>>,
+    stretches: Option<Arc<Stretches>>,
+}
+
+/// What a take's background work hands over when the take ends.
+#[derive(Default)]
+pub struct Finished {
+    pub language: Option<String>,
+    pub stretches: Option<Arc<Stretches>>,
 }
 
 impl LiveState {
-    fn finish(&self) -> Option<String> {
-        let handle = self.active.lock().unwrap().take()?;
+    fn finish(&self) -> Finished {
+        let Some(handle) = self.active.lock().unwrap().take() else {
+            return Finished::default();
+        };
         handle.stop.store(true, Ordering::Relaxed);
         // Native inference can take time to notice cancellation. Capture must
         // not join it; a late detection stays with the retired take instead.
+        // A stretch in flight is waited for by the final pass, not here.
         let language = handle.detected.lock().unwrap().take();
-        language
+        if let Some(s) = &handle.stretches {
+            s.close();
+        }
+        Finished { language, stretches: handle.stretches }
     }
 }
 
@@ -105,6 +230,10 @@ pub fn start(
     let stop_thread = stop_flag.clone();
     let detected = Arc::new(Mutex::new(None));
     let detected_thread = detected.clone();
+    // Dictating during a meeting, the final audio has the call's echo removed,
+    // so stretches heard from the raw tap would not match it.
+    let stretches = st.audio.dictation_tap.lock().unwrap().is_none().then(|| Arc::new(Stretches::default()));
+    let stretches_thread = stretches.clone();
     let app_thread = app.clone();
     std::thread::spawn(move || {
         run_live(
@@ -116,11 +245,13 @@ pub fn start(
             detect_with,
             stop_thread,
             detected_thread,
+            stretches_thread,
         )
     });
     *st.live.active.lock().unwrap() = Some(Handle {
         stop: stop_flag,
         detected,
+        stretches,
     });
     Ok(())
 }
@@ -129,9 +260,10 @@ pub fn stop(app: &AppHandle) {
     finish(app);
 }
 
-/// Stop the take's background work and hand over the language it detected.
-/// Taken, not copied: re-running transcription later detects afresh.
-pub fn finish(app: &AppHandle) -> Option<String> {
+/// Stop the take's background work and hand over the language it detected
+/// and the stretches it transcribed. Taken, not copied: re-running
+/// transcription later starts afresh.
+pub fn finish(app: &AppHandle) -> Finished {
     app.state::<AppState>().live.finish()
 }
 
@@ -152,6 +284,7 @@ fn run_live(
     mut detect_with: Option<PathBuf>,
     stop: Arc<AtomicBool>,
     detected: Arc<Mutex<Option<String>>>,
+    stretches: Option<Arc<Stretches>>,
 ) {
     if stop.load(Ordering::Relaxed) { return; }
     let could_detect = detect_with.is_some();
@@ -160,6 +293,7 @@ fn run_live(
     let prompt = initial_prompt.as_deref();
     let mut next_detect = Instant::now();
     let mut next_caption = Instant::now() + Duration::from_millis(CAPTION_GAP_MS);
+    let mut next_cut_check = Instant::now();
     while !stop.load(Ordering::Relaxed) && (!matches!(captions, Captions::Off) || detect_with.is_some()) {
         std::thread::sleep(Duration::from_millis(TICK_MS));
         if stop.load(Ordering::Relaxed) { break; }
@@ -184,11 +318,10 @@ fn run_live(
                 }
             }
         }
-        if stop.load(Ordering::Relaxed) { break; }
+        if stop.load(Ordering::Relaxed) || detect_with.is_some() { continue; }
         // With the language on auto, wait for it: Whisper's own guess on the
         // first second or two is unreliable and would caption another language.
-        let caption_due = now >= next_caption && detect_with.is_none();
-        if caption_due && matches!(captions, Captions::Pending) {
+        if matches!(captions, Captions::Pending) {
             // Built on this thread (Moonshine is !Send).
             captions = match caption_engine(&app, &selection, language.as_deref(), could_detect) {
                 Ok(engine) => Captions::Ready(engine),
@@ -198,25 +331,50 @@ fn run_live(
                 }
             };
         }
-        let engine = match &mut captions {
-            Captions::Ready(engine) if caption_due => engine,
-            _ => continue,
-        };
+        let Captions::Ready(engine) = &mut captions else { continue };
+        let st = app.state::<AppState>();
+        // Stretches use the engine the final pass routes to, which is only
+        // certain once the language is known (or the model never detects).
+        let settled = language.is_some() || !could_detect;
+        if let Some(stretches) = stretches.as_ref().filter(|_| settled && now >= next_cut_check) {
+            next_cut_check = now + Duration::from_millis(CUT_POLL_MS);
+            let samples = audio::snapshot_16k(&st.audio);
+            // Only this thread moves the cut, so it can't change before `begin`.
+            let from = stretches.cut();
+            if let Some(end) = next_cut(&samples, from).filter(|_| stretches.begin().is_some()) {
+                let text = asr::transcribe_text(asr::Caches::of(&st), engine, &samples[from..end], language.as_deref(), prompt);
+                stretches.land(end, text);
+                // A caption now would repeat the stretch's work.
+                continue;
+            }
+        }
+        if now < next_caption { continue; }
         next_caption = now + Duration::from_millis(CAPTION_GAP_MS);
-        let samples = audio::snapshot_16k(&app.state::<AppState>().audio);
-        if samples.len() < 1600 {
+        let samples = audio::snapshot_16k(&st.audio);
+        // Only the audio after the last stretch is new; the rest is settled.
+        let (cut, heard) = stretches.as_ref().map_or((0, String::new()), |s| (s.cut(), s.text()));
+        let tail = samples.get(cut..).unwrap_or_default();
+        if tail.len() < 1600 {
             continue;
         }
         // Abandoned when the take ends, so the final pass never waits on it.
-        let lang = language.as_deref();
-        let st = app.state::<AppState>();
-        let result = asr::transcribe_preview(asr::Caches::of(&st), engine, &samples, lang, prompt, stop.clone());
+        let result = asr::transcribe_preview(asr::Caches::of(&st), engine, tail, language.as_deref(), prompt, stop.clone());
         next_caption = next_caption.max(Instant::now() + now.elapsed() * 2);
         if let Ok(text) = result {
+            let text = join_heard(&heard, &text);
             if !text.is_empty() && !stop.load(Ordering::Relaxed) {
                 let _ = app.emit("dictation-live", serde_json::json!({ "takeId": take_id, "text": text }));
             }
         }
+    }
+}
+
+/// Speech heard before a cut, then after it.
+pub fn join_heard(before: &str, after: &str) -> String {
+    match (before.is_empty(), after.is_empty()) {
+        (true, _) => after.to_string(),
+        (_, true) => before.to_string(),
+        _ => format!("{before} {after}"),
     }
 }
 
@@ -242,12 +400,13 @@ fn caption_engine(
     }
 }
 
+fn is_voiced(frame: &[f32]) -> bool {
+    (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt() >= VOICED_RMS
+}
+
 /// Seconds of `samples` (16 kHz) that carry speech-level energy.
 fn voiced_secs(samples: &[f32]) -> f32 {
-    let voiced = samples
-        .chunks_exact(VOICED_FRAME)
-        .filter(|f| (f.iter().map(|s| s * s).sum::<f32>() / f.len() as f32).sqrt() >= VOICED_RMS)
-        .count();
+    let voiced = samples.chunks_exact(VOICED_FRAME).filter(|f| is_voiced(f)).count();
     (voiced * VOICED_FRAME) as f32 / audio::WHISPER_SAMPLE_RATE as f32
 }
 
@@ -261,19 +420,82 @@ mod tests {
         let old_stop = Arc::new(AtomicBool::new(false));
         let old_language = Arc::new(Mutex::new(None));
         *live.active.lock().unwrap() = Some(Handle {
-            stop: old_stop.clone(), detected: old_language.clone(),
+            stop: old_stop.clone(), detected: old_language.clone(), stretches: None,
         });
         // The old native inference has not returned. Finish still releases it.
-        assert_eq!(live.finish(), None);
+        assert_eq!(live.finish().language, None);
         assert!(old_stop.load(Ordering::Relaxed));
         *live.active.lock().unwrap() = Some(Handle {
             stop: Arc::new(AtomicBool::new(false)),
             detected: Arc::new(Mutex::new(Some("fr".into()))),
+            stretches: None,
         });
         // A late result cannot supply the language of the new take.
         *old_language.lock().unwrap() = Some("en".into());
-        assert_eq!(live.finish().as_deref(), Some("fr"));
-        assert_eq!(live.finish(), None);
+        assert_eq!(live.finish().language.as_deref(), Some("fr"));
+        assert_eq!(live.finish().language, None);
+    }
+
+    fn speech(secs: f32) -> Vec<f32> {
+        (0..(secs * 16_000.0) as usize).map(|i| if i % 2 == 0 { 0.1 } else { -0.1 }).collect()
+    }
+
+    fn quiet(secs: f32) -> Vec<f32> {
+        vec![0.002; (secs * 16_000.0) as usize]
+    }
+
+    #[test]
+    fn cuts_inside_the_first_long_pause_after_enough_speech() {
+        // A sentence break before 3 s of audio, then one after 5 s.
+        let take = [speech(2.0), quiet(0.5), speech(2.5), quiet(0.8), speech(2.0)].concat();
+        let cut = next_cut(&take, 0).expect("a pause after 5 s");
+        let pause = (5.0 * 16_000.0) as usize..(5.8 * 16_000.0) as usize;
+        assert!(pause.contains(&cut), "cut {cut} outside the pause {pause:?}");
+        // Silence is left on both sides of the cut, so no word is split.
+        assert!(cut - pause.start >= 1_600 && pause.end - cut >= 1_600, "cut {cut} too near an edge");
+        // From there, the last two seconds are too short to be a stretch.
+        assert_eq!(next_cut(&take, cut), None);
+    }
+
+    #[test]
+    fn does_not_cut_too_early_too_short_or_in_silence() {
+        // A long pause after only 2 s of audio isn't a stretch yet…
+        assert_eq!(next_cut(&[speech(2.0), quiet(1.0)].concat(), 0), None);
+        // …a pause inside a sentence is not a break…
+        assert_eq!(next_cut(&[speech(4.0), quiet(0.2), speech(1.0)].concat(), 0), None);
+        // …and audio with no speech in it is never sent alone.
+        assert_eq!(next_cut(&quiet(6.0), 0), None);
+        // Pauses before `from` don't count.
+        let take = [speech(4.0), quiet(1.0), speech(1.0)].concat();
+        assert_eq!(next_cut(&take, 70_000), None);
+    }
+
+    #[test]
+    fn the_final_pass_waits_for_a_stretch_in_flight_then_takes_the_rest() {
+        let stretches = Arc::new(Stretches::default());
+        assert_eq!(stretches.begin(), Some(0));
+        assert_eq!(stretches.begin(), None, "one stretch at a time");
+        stretches.close();
+        let settled = {
+            let s = stretches.clone();
+            std::thread::spawn(move || s.settle())
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!settled.is_finished(), "settle must wait for the stretch in flight");
+        stretches.land(48_000, Ok("Move the launch to Thursday.".into()));
+        assert_eq!(settled.join().unwrap(), (48_000, "Move the launch to Thursday.".to_string()));
+        assert_eq!(stretches.begin(), None, "no stretch starts after the take ended");
+    }
+
+    #[test]
+    fn a_failed_stretch_is_left_to_the_final_pass() {
+        let stretches = Stretches::default();
+        stretches.begin();
+        stretches.land(40_000, Ok("First part.".into()));
+        assert_eq!(stretches.begin(), Some(40_000));
+        stretches.land(90_000, Err("engine busy".into()));
+        assert_eq!(stretches.settle(), (40_000, "First part.".to_string()));
+        assert_eq!(stretches.begin(), None);
     }
 
     #[test]

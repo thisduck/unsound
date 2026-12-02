@@ -164,7 +164,7 @@ async fn stop_recording(app: AppHandle, recording_id: Option<String>) -> Result<
         let state = app.state::<AppState>();
         // Retire this take's preview immediately. It never joins inference or
         // touches the live worker of a later take during queued transcription.
-        let language = dictation::finish(&app);
+        let live = dictation::finish(&app);
         let result = stop_dictation_recording(&app, &state);
         let samples = recording_id.as_ref().filter(|_| result.is_ok())
             .map(|_| state.audio.last_recording.lock().unwrap().clone());
@@ -172,7 +172,8 @@ async fn stop_recording(app: AppHandle, recording_id: Option<String>) -> Result<
         if let (Some(id), Some(samples)) = (recording_id, samples) {
             state.pending_dictations.insert(id, dictation::RecordedTake {
                 samples,
-                language,
+                language: live.language,
+                stretches: live.stretches,
             });
         }
         Ok(result)
@@ -215,6 +216,7 @@ async fn transcribe(
         None => dictation::RecordedTake {
             samples: state.audio.last_recording.lock().unwrap().clone(),
             language: None,
+            stretches: None,
         },
     };
     let initial_prompt = vocab_prompt(&app);
@@ -225,7 +227,23 @@ async fn transcribe(
         // On auto, use the language detected while recording, sparing Whisper
         // its own detection pass.
         let language = language.or(recording.language);
-        transcribe_take(&worker_app, &model_id, language.as_deref(), &recording.samples, initial_prompt.as_deref())
+        let samples = &recording.samples;
+        // Speech up to the last pause was transcribed while recording; only
+        // the audio after it is left.
+        let (cut, heard) = recording.stretches.map(|s| s.settle()).unwrap_or_default();
+        let cut = cut.min(samples.len());
+        if cut == 0 {
+            return transcribe_take(&worker_app, &model_id, language.as_deref(), samples, initial_prompt.as_deref());
+        }
+        let tail = &samples[cut..];
+        let rate = audio::WHISPER_SAMPLE_RATE as f32;
+        eprintln!("[dictation] {:.1} s heard while recording; transcribing the last {:.1} s", cut as f32 / rate, tail.len() as f32 / rate);
+        let rest = if tail.len() < 1600 || stt::is_effectively_silent(tail) {
+            String::new()
+        } else {
+            transcribe_take(&worker_app, &model_id, language.as_deref(), tail, initial_prompt.as_deref())?
+        };
+        Ok(dictation::join_heard(&heard, &rest))
     })
     .await
     .map_err(|e| e.to_string())??;
