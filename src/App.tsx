@@ -448,6 +448,20 @@ export default function App() {
           }
           cleaningRef.current = take.id;
           try {
+            if (take.fromHotkey) {
+              // Typed into the front app as the cleanup streams, so it appears
+              // from the first words (or the transcript, if cleanup fails first).
+              const d = await api.cleanupAndDeliver(take.llm.id, text, take.prompt || undefined,
+                take.style || undefined, targetName, transliterate, take.id);
+              if (d.refined !== null) {
+                upsertTake({ refined: d.refined, llmModel: take.llm.name }, take.id, take.at);
+                if (current()) setCleaned(d.refined);
+              }
+              if (d.target) upsertTake({ app: d.target }, take.id, take.at);
+              if (d.error) setError(d.error);
+              if (current()) setStatus(`Typed into ${d.target || "the front app"}`);
+              return;
+            }
             refined = await api.cleanupText(take.llm.id, text, take.prompt || undefined,
               take.style || undefined, targetName, transliterate, take.id);
             upsertTake({ refined, llmModel: take.llm.name }, take.id, take.at);

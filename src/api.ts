@@ -377,6 +377,25 @@ export const api = {
       transliterate,
       takeId: takeId ?? null,
     }),
+  /// Clean up a shortcut take and type it into the front app as it streams.
+  cleanupAndDeliver: (
+    modelId: string,
+    text: string,
+    prompt?: string,
+    styleId?: string,
+    targetLang?: string,
+    transliterate = false,
+    takeId?: string,
+  ) =>
+    invoke<{ refined: string | null; target: string; error: string | null }>("cleanup_and_deliver", {
+      modelId,
+      text,
+      prompt: prompt ?? null,
+      styleId: styleId ?? null,
+      targetLang: targetLang ?? null,
+      transliterate,
+      takeId: takeId ?? null,
+    }),
   defaultCleanupPrompt: () => invoke<string>("default_cleanup_prompt"),
   getSettings: () => invoke<Settings>("get_settings"),
   setShortcuts: (handsFree: string[], pushToTalk: string[]) =>

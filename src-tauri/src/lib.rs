@@ -420,6 +420,79 @@ async fn cleanup_text(
     result
 }
 
+/// A shortcut take's delivery: what was typed and what went wrong.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Delivery {
+    /// The cleaned-up text, when cleanup finished.
+    refined: Option<String>,
+    /// The app typed into.
+    target: String,
+    /// Why the text was left unfinished, or the raw transcript typed instead.
+    error: Option<String>,
+}
+
+/// Clean up a shortcut take and type it into the front app as the reply
+/// streams (see `deliver::StreamTyper`). If cleanup fails before anything is
+/// typed, the raw transcript is typed instead; after that, nothing more is,
+/// so no text is typed twice.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn cleanup_and_deliver(
+    app: AppHandle,
+    model_id: String,
+    text: String,
+    prompt: Option<String>,
+    style_id: Option<String>,
+    target_lang: Option<String>,
+    transliterate: bool,
+    take_id: Option<String>,
+) -> Result<Delivery, String> {
+    let _work = updates::work_permit()?;
+    let model = models::llm_model(&app, &model_id)?;
+    let (system_prompt, style) = cleanup_setup(&app, prompt, style_id);
+    let target = frontapp::frontmost_app();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut typer = deliver::StreamTyper::start(&app, target.clone());
+        let result = llm::cleanup(
+            &mut |chunk: &str| {
+                let _ = app.emit("llm-token", serde_json::json!({ "takeId": take_id, "chunk": chunk }));
+                typer.push(chunk);
+            },
+            &state.llm,
+            &model,
+            &system_prompt,
+            &text,
+            style.as_ref(),
+            target_lang.as_deref(),
+            transliterate,
+        );
+        let _ = app.emit("llm-done", result.is_ok());
+        let target = target.unwrap_or_default();
+        Ok(match result {
+            Ok(refined) => {
+                *state.last_output.lock().unwrap() = refined.clone();
+                let typed = typer.finish(&refined);
+                Delivery { refined: Some(refined), target, error: typed.stopped }
+            }
+            Err(e) => {
+                let typed = typer.abort();
+                let error = if typed.text.is_empty() {
+                    deliver::deliver_text(&app, &text)?;
+                    *state.last_output.lock().unwrap() = text.clone();
+                    format!("Cleanup failed, so the transcript was typed as heard: {e}")
+                } else {
+                    format!("Cleanup failed partway, so only part of the text was typed: {e}")
+                };
+                Delivery { refined: None, target, error: Some(typed.stopped.unwrap_or(error)) }
+            }
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn default_cleanup_prompt() -> String {
     llm::DEFAULT_CLEANUP_PROMPT.to_string()
@@ -1510,6 +1583,7 @@ pub fn run() {
             start_live_dictation,
             stop_live_dictation,
             cleanup_text,
+            cleanup_and_deliver,
             default_cleanup_prompt,
             get_settings,
             set_shortcuts,

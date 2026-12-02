@@ -532,7 +532,7 @@ pub fn cleanup_text(
 
 /// `cleanup_text`, streaming tokens to `on_token`.
 #[allow(clippy::too_many_arguments)]
-fn cleanup(
+pub(crate) fn cleanup(
     on_token: &mut dyn FnMut(&str),
     state: &LlmState,
     model: &Model,
