@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
-use transcribe_cpp::{CancelToken, Model, RunOptions, Session, TimestampKind};
+use transcribe_cpp::{CancelToken, Feature, Model, RunOptions, Session, TimestampKind};
 
 /// One recognized word, in ms from the start of the buffer.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +29,7 @@ pub struct Output {
 
 struct Loaded {
     key: String,
+    supports_prompt: bool,
     // Declared before the model: a session must be freed first.
     session: Session,
     _model: Model,
@@ -48,59 +49,79 @@ impl ParakeetState {
         *self.loaded.lock().unwrap() = None;
     }
 
-    fn with_session<R>(&self, model_path: &Path, f: impl FnOnce(&mut Session) -> R) -> Result<R, String> {
+    fn with_session<R>(&self, model_path: &Path, f: impl FnOnce(&mut Session, bool) -> R) -> Result<R, String> {
         let key = model_path.to_string_lossy().to_string();
         let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
         if loaded.as_ref().is_none_or(|l| l.key != key) {
             // Drop the previous model before loading another.
             *loaded = None;
-            let model = Model::load(model_path).map_err(|e| format!("failed to load Parakeet model: {e}"))?;
+            let model = Model::load(model_path).map_err(|e| format!("failed to load speech model: {e}"))?;
+            let supports_prompt = model.supports(Feature::ContextPrompt);
             let session = model
                 .session()
-                .map_err(|e| format!("failed to start Parakeet session: {e}"))?;
-            eprintln!("[parakeet] loaded {} on {}", model.variant(), model.backend());
-            *loaded = Some(Loaded { key, session, _model: model });
+                .map_err(|e| format!("failed to start speech session: {e}"))?;
+            eprintln!("[transcribe.cpp] loaded {} on {}", model.variant(), model.backend());
+            *loaded = Some(Loaded { key, supports_prompt, session, _model: model });
         }
-        Ok(f(&mut loaded.as_mut().unwrap().session))
+        let l = loaded.as_mut().unwrap();
+        Ok(f(&mut l.session, l.supports_prompt))
     }
 
     /// Load the model and build its Metal pipelines with a throwaway run.
     pub fn warmup(&self, model_path: &Path) -> Result<(), String> {
-        self.with_session(model_path, |s| {
-            let _ = s.run(&[0.0; 4800], &run_options());
+        self.with_session(model_path, |s, _| {
+            let _ = s.run(&[0.0; 4800], &run_options(None, None, false));
         })
     }
 
     /// Transcribe 16 kHz mono samples. `stop` aborts the run between decode
     /// steps (transcribe.cpp polls it); an aborted run is an error.
     pub fn transcribe(&self, model_path: &Path, samples: &[f32], stop: Option<&AtomicBool>) -> Result<Output, String> {
+        self.transcribe_with(model_path, samples, None, None, stop)
+    }
+
+    /// Transcribe 16 kHz mono samples through transcribe.cpp (Parakeet,
+    /// Qwen3-ASR, Cohere Transcribe, etc.), passing `language` when the caller
+    /// wants an explicit language hint and `prompt` when the loaded model
+    /// supports context prompting.
+    pub fn transcribe_with(
+        &self,
+        model_path: &Path,
+        samples: &[f32],
+        language: Option<&str>,
+        prompt: Option<&str>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Output, String> {
         let stopped = || stop.is_some_and(|s| s.load(Ordering::Relaxed));
         if stopped() {
             return Err("transcription paused".into());
         }
-        let result = self.with_session(model_path, |session| match stop {
-            None => session.run(samples, &run_options()),
-            Some(stop) => {
-                // transcribe.cpp takes its own cancel token; mirror `stop` into it.
-                let token = CancelToken::new();
-                session.set_cancel_token(&token);
-                let done = AtomicBool::new(false);
-                let result = std::thread::scope(|scope| {
-                    scope.spawn(|| {
-                        while !done.load(Ordering::Relaxed) {
-                            if stop.load(Ordering::Relaxed) {
-                                token.cancel();
-                                return;
+        let result = self.with_session(model_path, |session, supports_prompt| {
+            let opts = run_options(language, prompt, supports_prompt);
+            match stop {
+                None => session.run(samples, &opts),
+                Some(stop) => {
+                    // transcribe.cpp takes its own cancel token; mirror `stop` into it.
+                    let token = CancelToken::new();
+                    session.set_cancel_token(&token);
+                    let done = AtomicBool::new(false);
+                    let result = std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            while !done.load(Ordering::Relaxed) {
+                                if stop.load(Ordering::Relaxed) {
+                                    token.cancel();
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(1));
                             }
-                            std::thread::sleep(Duration::from_millis(1));
-                        }
+                        });
+                        let r = session.run(samples, &opts);
+                        done.store(true, Ordering::Relaxed);
+                        r
                     });
-                    let r = session.run(samples, &run_options());
-                    done.store(true, Ordering::Relaxed);
-                    r
-                });
-                session.clear_cancel_token();
-                result
+                    session.clear_cancel_token();
+                    result
+                }
             }
         })?;
         if stopped() {
@@ -121,10 +142,20 @@ impl ParakeetState {
     }
 }
 
-/// Greedy TDT decode with word timestamps. No language hint: the TDT models
-/// do not condition on one (transcribe.cpp would only validate it).
-fn run_options() -> RunOptions {
-    RunOptions { timestamps: TimestampKind::Word, ..Default::default() }
+/// Automatic richest timestamp granularity (word timestamps on Parakeet,
+/// text-only on Qwen3-ASR and Cohere), optional language hint, and context
+/// prompt when the loaded model supports it.
+fn run_options(language: Option<&str>, prompt: Option<&str>, supports_prompt: bool) -> RunOptions {
+    RunOptions {
+        timestamps: TimestampKind::Auto,
+        language: language.map(str::trim).filter(|l| !l.is_empty()).map(str::to_string),
+        prompt: if supports_prompt {
+            prompt.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string)
+        } else {
+            None
+        },
+        ..Default::default()
+    }
 }
 
 /// Assign words to the pieces of a batched buffer by each word's midpoint.

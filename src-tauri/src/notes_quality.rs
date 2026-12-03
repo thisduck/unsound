@@ -274,6 +274,17 @@ mod tests {
         assert!(f.facts[0].due.is_empty());
         assert!(!phrase("Monday", "day"));
     }
+
+    #[test]
+    fn summary_templates_preserve_citation_prompt_and_add_focus() {
+        assert_eq!(compose_prompt(None), COMPOSE_PROMPT);
+        assert_eq!(compose_prompt(Some("")), COMPOSE_PROMPT);
+        let standup = compose_prompt(Some("standup"));
+        assert!(standup.starts_with(COMPOSE_PROMPT));
+        assert!(standup.contains("Standup"));
+        let review = compose_prompt(Some("design_review"));
+        assert!(review.contains("trade-offs"));
+    }
 }
 
 #[cfg(test)]
@@ -345,6 +356,14 @@ mod speaker_correction_tests {
                 "them:0"
             );
         }
+
+        // Merging two speakers collapses all lines into the target and cleans up old names.
+        store::set_speaker_name(&db, "m", "them:0", "Alex").unwrap();
+        store::merge_speakers(&db, "m", "them:0", &key).unwrap();
+        let m3 = store::get_meeting(&db, "m").unwrap().unwrap();
+        assert!(m3.segments.iter().all(|s| s.speaker != "them:0"));
+        assert!(!m3.speaker_names.contains_key("them:0"));
+        assert_eq!(m3.speaker_names[&key], "Priya");
     }
 }
 
@@ -352,6 +371,20 @@ pub const COMPOSE_PROMPT: &str = r#"Write concise meeting notes from the numbere
 Return overview, keyPoints, decisions, openQuestions (arrays of text plus factIds) and actionIds (the IDs of surviving action facts). Every statement must cite the facts that support the ENTIRE statement. Use only supplied IDs. Do not write timestamp strings; the application attaches the real source times.
 Keep proposals and open questions separate from decisions. A decision entry must cite a decision fact. Preserve conditions, negations and uncertainty. Use the final corrected value, explain unresolved disagreement, and exclude actions that were later canceled or replaced. Merge duplicates, keep the most specific surviving commitment, and never invent ownership or dates. Only action facts may appear in actionIds.
 The user's own notes and flagged moments indicate priorities but do not prove that a decision or commitment was made. They will also be shown separately. Prefer concise, specific points over generic meeting descriptions. Aim for 2 overview entries and at most 12 other entries. Return empty arrays for sections that do not apply."#;
+
+/// Build the composition system prompt for a selected summary template while
+/// keeping strict fact-citation rules intact.
+pub fn compose_prompt(template: Option<&str>) -> String {
+    let focus = match template.unwrap_or("").trim() {
+        "one_on_one" => "\nTemplate focus (1:1 Check-in): Emphasize progress, feedback, blockers, growth/career topics, and commitments between the participants.",
+        "standup" => "\nTemplate focus (Standup / Sync): Keep bullets ultra-crisp. Group around completed updates, active priorities, blockers, and immediate next steps.",
+        "design_review" => "\nTemplate focus (Technical / Design Review): Emphasize architecture options, trade-offs, risks, open engineering questions, and explicit technical decisions.",
+        "sales" => "\nTemplate focus (Customer / Sales Call): Emphasize customer pain points, requirements, objections, timeline or pricing mentions, and agreed next steps.",
+        "interview" => "\nTemplate focus (Interview): Emphasize concrete examples of candidate experience, strengths, gaps or concerns discussed, and hiring next steps.",
+        _ => "",
+    };
+    format!("{COMPOSE_PROMPT}{focus}")
+}
 
 pub fn compose_schema(facts: &Facts) -> serde_json::Value {
     let section = |ids: Vec<usize>| {

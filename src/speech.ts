@@ -13,7 +13,9 @@ export function migrateSttId(id: string): string {
 /// most accurate first (mirrors `models::FALLBACK_WHISPER`).
 const FALLBACK_WHISPER = [
   "whisper-large-v3-turbo",
+  "whisper-large-v3-turbo-q5",
   "whisper-large-v3",
+  "whisper-large-v3-q5",
   "whisper-medium",
   "whisper-small",
   "whisper-base",

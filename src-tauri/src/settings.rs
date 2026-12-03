@@ -183,8 +183,17 @@ pub struct MeetingSettings {
     pub summary_model: String,
     /// Speech model for meetings; empty = the dictation speech model.
     pub speech_model: String,
+    /// Optional local high-accuracy speech model to run automatically after a
+    /// live meeting finishes ("fast live, accurate final"); empty = off.
+    pub post_speech_model: String,
     /// Spoken language for meetings: None follows dictation, "" auto-detects.
     pub language: Option<String>,
+    /// Run a fast local LLM transcript polish pass after recording finishes.
+    pub polish_transcript: bool,
+    /// Default summary template id ("" or "default", "one_on_one", "standup", "design_review", "sales", "interview").
+    pub summary_template: String,
+    /// Automatically stop recording after a short cancellable countdown when the call app releases the mic.
+    pub auto_stop_on_call_end: bool,
 }
 
 impl Default for MeetingSettings {
@@ -195,7 +204,11 @@ impl Default for MeetingSettings {
             embedding_model: String::new(),
             summary_model: String::new(),
             speech_model: String::new(),
+            post_speech_model: String::new(),
             language: None,
+            polish_transcript: true,
+            summary_template: String::new(),
+            auto_stop_on_call_end: true,
         }
     }
 }

@@ -12,6 +12,7 @@ import {
   ToolGuide,
 } from "./api";
 import { ACTION_LABELS } from "./meetings/TaskCard";
+import { SUMMARY_TEMPLATES } from "./meetings/format";
 import { openPermissions } from "./permissionsModel";
 import { PrefCard, PrefCheck, PrefGroup, PrefRow } from "./sections";
 import { Icon, useConfirm } from "./ui";
@@ -984,7 +985,7 @@ export function MeetingsSection({ models, onError }: { models: ModelInfo[]; onEr
   if (!s) return null;
   const stts = models.filter((m) => m.kind === "stt" && m.downloaded && !m.provider);
   const llms = models.filter((m) => m.kind === "llm" && m.downloaded);
-  const embs = models.filter((m) => m.kind === "diarize" && m.id !== "diarize-segmentation" && m.downloaded);
+  const embs = models.filter((m) => m.kind === "diarize" && m.id !== "diarize-segmentation" && m.id !== "diarize-sortformer" && m.downloaded);
   // "" means the default speaker model (CAM++).
   const embValue = s.embeddingModel || "diarize-embedding";
   const langValue = s.language === null ? "same" : s.language === "" ? "auto" : s.language;
@@ -1031,6 +1032,29 @@ export function MeetingsSection({ models, onError }: { models: ModelInfo[]; onEr
               )}
             </select>
           </PrefRow>
+          <PrefRow
+            label="Accuracy pass (after meeting)"
+            desc="Optional heavier local model (e.g. Cohere Transcribe 2B or Qwen3-ASR 1.7B) to re-transcribe automatically once recording stops."
+          >
+            <select
+              className="select"
+              aria-label="Post-meeting accuracy speech model"
+              value={s.postSpeechModel ?? ""}
+              onChange={(e) => save({ ...s, postSpeechModel: e.target.value })}
+            >
+              <option value="">Off (keep live transcript)</option>
+              {stts.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))}
+              {s.postSpeechModel && !stts.some((m) => m.id === s.postSpeechModel) && (
+                <option value={s.postSpeechModel}>
+                  {models.find((m) => m.id === s.postSpeechModel)?.name ?? s.postSpeechModel} (not installed)
+                </option>
+              )}
+            </select>
+          </PrefRow>
           <PrefRow label="Spoken language" desc="Pick one if auto-detect gets it wrong.">
             <select
               className="select"
@@ -1069,6 +1093,20 @@ export function MeetingsSection({ models, onError }: { models: ModelInfo[]; onEr
             </select>
           </PrefRow>
           <DataPolicyNote policy={modelPolicy(llms.find((m) => m.id === s.summaryModel))} />
+          <PrefRow label="Summary template" desc="Default focus for written meeting notes.">
+            <select
+              className="select"
+              aria-label="Summary template"
+              value={s.summaryTemplate ?? ""}
+              onChange={(e) => save({ ...s, summaryTemplate: e.target.value })}
+            >
+              {SUMMARY_TEMPLATES.map((t) => (
+                <option key={t.id || "default"} value={t.id}>
+                  {t.label}
+                </option>
+              ))}
+            </select>
+          </PrefRow>
           <PrefRow label="Speaker detection" desc="Tells the other people on the call apart.">
             <select
               className="select"
@@ -1106,6 +1144,12 @@ export function MeetingsSection({ models, onError }: { models: ModelInfo[]; onEr
             onChange={(v) => save({ ...s, detectMeetings: v })}
           />
           <PrefCheck
+            label="Auto-stop when the call ends"
+            desc="Starts a 15-second cancellable countdown when the call app releases the microphone (cancels if remote audio resumes)."
+            checked={s.autoStopOnCallEnd ?? true}
+            onChange={(v) => save({ ...s, autoStopOnCallEnd: v })}
+          />
+          <PrefCheck
             label="Use my calendar"
             desc="Names recordings and attendees from the current event."
             checked={s.useCalendar && cal === "granted"}
@@ -1119,6 +1163,12 @@ export function MeetingsSection({ models, onError }: { models: ModelInfo[]; onEr
               }
               save({ ...s, useCalendar: access === "granted" });
             }}
+          />
+          <PrefCheck
+            label="Polish transcript after meeting"
+            desc="Runs a fast local LLM pass to fix attendee names, glossary terms, punctuation, and spelled-out numbers without paraphrasing."
+            checked={s.polishTranscript ?? true}
+            onChange={(v) => save({ ...s, polishTranscript: v })}
           />
         </PrefCard>
         {cal === "denied" && (

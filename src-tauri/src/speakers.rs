@@ -854,6 +854,309 @@ fn agglomerate(sim0: &[f32], n: usize, target: Option<usize>, threshold: f32) ->
         .collect()
 }
 
+// ---- neural frame-level diarization (Sortformer + Pyannote) -----------------
+
+/// One frame-diarized speaker turn in milliseconds on the channel clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpeakerTurn {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// Dense 0-based speaker index ordered by first appearance.
+    pub speaker: usize,
+}
+
+/// Normalize arbitrary raw speaker ids into dense 0..k keys ordered by first
+/// appearance in time.
+fn normalize_turns(mut raw: Vec<(i64, i64, i32)>) -> Vec<SpeakerTurn> {
+    raw.retain(|(s, e, _)| *e > *s);
+    raw.sort_by_key(|&(s, e, _)| (s, e));
+    let mut map = std::collections::HashMap::<i32, usize>::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for (start_ms, end_ms, id) in raw {
+        let next = map.len();
+        let speaker = *map.entry(id).or_insert(next);
+        out.push(SpeakerTurn {
+            start_ms,
+            end_ms,
+            speaker,
+        });
+    }
+    out
+}
+
+/// Run NVIDIA Sortformer v2.1 GGUF diarization through vendored `transcribe.cpp`
+/// (Metal/CPU). Detects rapid speaker turns and overlapping speech at frame
+/// resolution for up to 4 speakers.
+pub fn diarize_sortformer(model_path: &Path, samples: &[f32]) -> Result<Vec<SpeakerTurn>, String> {
+    if samples.len() < SAMPLE_RATE as usize / 2 {
+        return Ok(Vec::new());
+    }
+    let conditioned = crate::audio_prep::condition_speech(samples);
+    let model = transcribe_cpp::Model::load(model_path)
+        .map_err(|e| format!("failed to load Sortformer diarizer: {e}"))?;
+    let mut session = model
+        .diarize_session()
+        .map_err(|e| format!("failed to start Sortformer session: {e}"))?;
+    let segments = session
+        .run(&conditioned, &transcribe_cpp::DiarizeOptions::default())
+        .map_err(|e| format!("Sortformer diarization failed: {e}"))?;
+    let raw = segments
+        .into_iter()
+        .map(|s| (s.t0_ms, s.t1_ms, s.speaker_id))
+        .collect();
+    Ok(normalize_turns(raw))
+}
+
+/// Run offline Pyannote Segmentation 3.0 + speaker embedding clustering through
+/// `sherpa-onnx`. Handles arbitrary speaker counts and detects mid-chunk
+/// speaker changes.
+pub fn diarize_pyannote(
+    seg_path: &Path,
+    emb_path: &Path,
+    samples: &[f32],
+    num_speakers: Option<usize>,
+) -> Result<Vec<SpeakerTurn>, String> {
+    if samples.len() < SAMPLE_RATE as usize / 2 {
+        return Ok(Vec::new());
+    }
+    let conditioned = crate::audio_prep::condition_speech(samples);
+    let config = sherpa_rs::diarize::DiarizeConfig {
+        num_clusters: Some(num_speakers.filter(|&n| n > 0).map(|n| n as i32).unwrap_or(-1)),
+        threshold: Some(0.55),
+        min_duration_on: Some(0.25),
+        min_duration_off: Some(0.35),
+        provider: None,
+        debug: false,
+    };
+    let mut diarizer = sherpa_rs::diarize::Diarize::new(seg_path, emb_path, config)
+        .map_err(|e| format!("failed to init pyannote diarizer: {e}"))?;
+    let segments = diarizer
+        .compute(conditioned, None)
+        .map_err(|e| format!("pyannote diarization failed: {e}"))?;
+    let raw = segments
+        .into_iter()
+        .map(|s| ((s.start * 1000.0).round() as i64, (s.end * 1000.0).round() as i64, s.speaker))
+        .collect();
+    Ok(normalize_turns(raw))
+}
+
+/// Assign each transcript span `(start_ms, end_ms)` to the speaker turn with
+/// the largest temporal overlap. Spans that fall slightly outside turns (due to
+/// VAD padding) inherit the nearest turn in time.
+pub fn assign_turns_to_spans(turns: &[SpeakerTurn], spans: &[(i64, i64)]) -> Vec<Option<usize>> {
+    if turns.is_empty() {
+        return vec![None; spans.len()];
+    }
+    spans
+        .iter()
+        .map(|&(start, end)| {
+            let mut overlap_by_speaker = std::collections::HashMap::<usize, i64>::new();
+            for t in turns {
+                let ov = end.min(t.end_ms) - start.max(t.start_ms);
+                if ov > 0 {
+                    *overlap_by_speaker.entry(t.speaker).or_insert(0) += ov;
+                }
+            }
+            if let Some((&best_spk, _)) = overlap_by_speaker
+                .iter()
+                .max_by(|(ka, va), (kb, vb)| va.cmp(vb).then_with(|| kb.cmp(ka)))
+            {
+                return Some(best_spk);
+            }
+            // No direct overlap: assign the nearest turn by distance to span midpoint.
+            let mid = (start + end) / 2;
+            turns
+                .iter()
+                .min_by_key(|t| {
+                    if mid < t.start_ms {
+                        t.start_ms - mid
+                    } else if mid > t.end_ms {
+                        mid - t.end_ms
+                    } else {
+                        0
+                    }
+                })
+                .map(|t| t.speaker)
+        })
+        .collect()
+}
+
+/// Outcome of aligning a single segment's word timestamps against neural
+/// speaker turns.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SegmentSplit {
+    /// Whole segment belongs to one speaker (or had no word timestamps).
+    Single(Option<usize>),
+    /// Segment contained a rapid mid-chunk speaker switch and was split at
+    /// exact word boundaries into 2+ speaker-attributed sub-segments.
+    Split(Vec<(usize, i64, i64, String, Vec<crate::store::WordSpan>)>),
+}
+
+/// Align one segment against neural frame-level speaker turns. When the segment
+/// carries word timestamps (e.g. from Parakeet) and overlaps 2+ speaker turns,
+/// split it cleanly at the exact word boundary while smoothing 1-word micro-blips
+/// (< 350 ms) sandwiched inside a single speaker's sentence.
+pub fn align_or_split_segment(
+    seg: &crate::store::Segment,
+    turns: &[SpeakerTurn],
+) -> SegmentSplit {
+    if turns.is_empty() {
+        return SegmentSplit::Single(None);
+    }
+    if seg.words.len() < 2 {
+        let single = assign_turns_to_spans(turns, &[(seg.start_ms, seg.end_ms)])
+            .into_iter()
+            .next()
+            .flatten();
+        return SegmentSplit::Single(single);
+    }
+
+    // 80 ms frame-boundary tolerance (Parakeet TDT / Sortformer frame rate).
+    const BOUNDARY_TOL_MS: i64 = 80;
+    let mut word_spk: Vec<Option<usize>> = seg
+        .words
+        .iter()
+        .map(|w| {
+            let mut by_spk = std::collections::HashMap::<usize, i64>::new();
+            for t in turns {
+                let ov = w.end_ms.min(t.end_ms) - w.start_ms.max(t.start_ms);
+                if ov > 0 {
+                    *by_spk.entry(t.speaker).or_insert(0) += ov;
+                }
+            }
+            if let Some((&best, _)) = by_spk
+                .iter()
+                .max_by(|(ka, va), (kb, vb)| va.cmp(vb).then_with(|| kb.cmp(ka)))
+            {
+                return Some(best);
+            }
+            // Boundary recovery: look within 80 ms before falling back to nearest turn.
+            let mid = (w.start_ms + w.end_ms) / 2;
+            turns
+                .iter()
+                .filter(|t| mid >= t.start_ms - BOUNDARY_TOL_MS && mid <= t.end_ms + BOUNDARY_TOL_MS)
+                .min_by_key(|t| {
+                    if mid < t.start_ms {
+                        t.start_ms - mid
+                    } else if mid > t.end_ms {
+                        mid - t.end_ms
+                    } else {
+                        0
+                    }
+                })
+                .or_else(|| {
+                    turns.iter().min_by_key(|t| {
+                        if mid < t.start_ms {
+                            t.start_ms - mid
+                        } else if mid > t.end_ms {
+                            mid - t.end_ms
+                        } else {
+                            0
+                        }
+                    })
+                })
+                .map(|t| t.speaker)
+        })
+        .collect();
+
+    // Smooth isolated 1-word micro-blips (< 350 ms) surrounded by the same speaker.
+    for i in 1..word_spk.len().saturating_sub(1) {
+        if word_spk[i - 1].is_some()
+            && word_spk[i - 1] == word_spk[i + 1]
+            && word_spk[i] != word_spk[i - 1]
+            && (seg.words[i].end_ms - seg.words[i].start_ms) < 350
+        {
+            word_spk[i] = word_spk[i - 1];
+        }
+    }
+
+    // Group consecutive words by speaker.
+    let mut runs: Vec<(usize, Vec<crate::store::WordSpan>)> = Vec::new();
+    for (w, spk) in seg.words.iter().zip(word_spk) {
+        let Some(k) = spk else { continue };
+        if let Some(last) = runs.last_mut().filter(|(lk, _)| *lk == k) {
+            last.1.push(w.clone());
+        } else {
+            runs.push((k, vec![w.clone()]));
+        }
+    }
+
+    if runs.is_empty() {
+        return SegmentSplit::Single(None);
+    }
+    if runs.len() == 1 {
+        return SegmentSplit::Single(Some(runs[0].0));
+    }
+
+    let parts: Vec<_> = runs
+        .into_iter()
+        .filter_map(|(k, ws)| {
+            let text = ws
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                return None;
+            }
+            let start_ms = ws.first().unwrap().start_ms;
+            let end_ms = ws.last().unwrap().end_ms.max(start_ms);
+            Some((k, start_ms, end_ms, text, ws))
+        })
+        .collect();
+
+    if parts.len() <= 1 {
+        SegmentSplit::Single(parts.first().map(|p| p.0))
+    } else {
+        SegmentSplit::Split(parts)
+    }
+}
+
+/// Build per-speaker voice centroids from assigned spans so neural frame
+/// diarization (Sortformer / Pyannote) still powers Unsound's remembered
+/// voiceprints and voice enrollment.
+pub fn compute_span_centroids(
+    embedder: &mut Embedder,
+    keys: &[Option<usize>],
+    spans: &[(i64, i64)],
+    audio_samples: &[f32],
+) -> Vec<(usize, Vec<f32>, usize, i64)> {
+    let mut by_key = std::collections::BTreeMap::<usize, (Vec<f32>, usize, i64)>::new();
+    for (&key, &(start_ms, end_ms)) in keys.iter().zip(spans) {
+        let Some(k) = key else { continue };
+        let entry = by_key.entry(k).or_insert_with(|| (Vec::new(), 0, 0));
+        entry.1 += 1;
+        entry.2 += (end_ms - start_ms).max(0);
+        let from = ((start_ms.max(0) as u64) * SAMPLE_RATE as u64 / 1000) as usize;
+        let to = ((end_ms.max(start_ms) as u64) * SAMPLE_RATE as u64 / 1000)
+            .min(audio_samples.len() as u64) as usize;
+        if to > from {
+            let chunk = crate::audio_prep::condition_speech(&audio_samples[from..to]);
+            if let Some(emb) = embedder.embed(&chunk) {
+                if entry.0.is_empty() {
+                    entry.0 = emb;
+                } else {
+                    for (s, x) in entry.0.iter_mut().zip(&emb) {
+                        *s += x;
+                    }
+                }
+            }
+        }
+    }
+    by_key
+        .into_iter()
+        .map(|(k, (sum, n_segs, speech_ms))| {
+            let centroid = if sum.is_empty() {
+                Vec::new()
+            } else {
+                normalize(sum).unwrap_or_default()
+            };
+            (k, centroid, n_segs, speech_ms)
+        })
+        .collect()
+}
+
 // ---- tests -------------------------------------------------------------------
 
 #[cfg(test)]
@@ -900,6 +1203,90 @@ mod tests {
         assert!(cosine(&axis(0), &axis(1)).abs() < 1e-6);
         assert_eq!(cosine(&[], &[]), 0.0);
         assert_eq!(cosine(&[1.0, 0.0], &[1.0]), 0.0);
+    }
+
+    #[test]
+    fn turn_normalization_and_overlap_assignment() {
+        let turns = normalize_turns(vec![
+            (3_000, 6_000, 7),
+            (0, 2_800, 4),
+            (6_200, 9_000, 4),
+        ]);
+        // First-appearance ordering: raw speaker 4 -> 0, raw speaker 7 -> 1.
+        assert_eq!(turns[0], SpeakerTurn { start_ms: 0, end_ms: 2_800, speaker: 0 });
+        assert_eq!(turns[1], SpeakerTurn { start_ms: 3_000, end_ms: 6_000, speaker: 1 });
+        assert_eq!(turns[2], SpeakerTurn { start_ms: 6_200, end_ms: 9_000, speaker: 0 });
+
+        let spans = vec![
+            (100, 2_500),  // mostly speaker 0
+            (2_700, 5_500), // 100ms spk0 vs 2500ms spk1 -> speaker 1
+            (5_900, 6_100), // in gap -> nearest is speaker 1 (ends 6000) or 0 (starts 6200) -> 1
+            (6_500, 8_800), // speaker 0
+        ];
+        let assigned = assign_turns_to_spans(&turns, &spans);
+        assert_eq!(assigned, vec![Some(0), Some(1), Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn splits_mid_chunk_speaker_switch_at_exact_word_boundary() {
+        use crate::store::{Segment, WordSpan};
+        let w = |s, e, t: &str| WordSpan { start_ms: s, end_ms: e, text: t.into() };
+        let seg = Segment {
+            id: 42,
+            speaker: "them:0".into(),
+            source: "system".into(),
+            start_ms: 0,
+            end_ms: 4_000,
+            text: "Let's ship Friday. Sounds good to me.".into(),
+            words: vec![
+                w(0, 400, "Let's"),
+                w(420, 900, "ship"),
+                w(920, 1_700, "Friday."),
+                w(2_050, 2_500, "Sounds"),
+                w(2_520, 2_900, "good"),
+                w(2_920, 3_200, "to"),
+                w(3_220, 3_800, "me."),
+            ],
+        };
+        let turns = vec![
+            SpeakerTurn { start_ms: 0, end_ms: 1_800, speaker: 0 },
+            SpeakerTurn { start_ms: 2_000, end_ms: 3_900, speaker: 1 },
+        ];
+        match align_or_split_segment(&seg, &turns) {
+            SegmentSplit::Split(parts) => {
+                assert_eq!(parts.len(), 2);
+                assert_eq!((parts[0].0, parts[0].1, parts[0].2, parts[0].3.as_str()), (0, 0, 1_700, "Let's ship Friday."));
+                assert_eq!((parts[1].0, parts[1].1, parts[1].2, parts[1].3.as_str()), (1, 2_050, 3_800, "Sounds good to me."));
+            }
+            other => panic!("expected word-boundary split, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn smooths_single_short_crosstalk_blip_without_splitting() {
+        use crate::store::{Segment, WordSpan};
+        let w = |s, e, t: &str| WordSpan { start_ms: s, end_ms: e, text: t.into() };
+        let seg = Segment {
+            id: 43,
+            speaker: "them:0".into(),
+            source: "system".into(),
+            start_ms: 0,
+            end_ms: 2_000,
+            text: "We should ship it now".into(),
+            words: vec![
+                w(0, 400, "We"),
+                w(420, 800, "should"),
+                w(820, 1_000, "ship"), // 180 ms blip overlapping turn 1
+                w(1_050, 1_400, "it"),
+                w(1_420, 1_900, "now"),
+            ],
+        };
+        let turns = vec![
+            SpeakerTurn { start_ms: 0, end_ms: 810, speaker: 0 },
+            SpeakerTurn { start_ms: 810, end_ms: 1_010, speaker: 1 },
+            SpeakerTurn { start_ms: 1_010, end_ms: 2_000, speaker: 0 },
+        ];
+        assert_eq!(align_or_split_segment(&seg, &turns), SegmentSplit::Single(Some(0)));
     }
 
     #[test]

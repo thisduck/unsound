@@ -61,6 +61,11 @@ pub enum SttEngine {
     Whisper,
     /// Parakeet TDT through transcribe.cpp.
     Parakeet,
+    /// Qwen3-ASR through transcribe.cpp (30 languages + context prompting).
+    #[serde(rename = "qwen3-asr")]
+    Qwen3Asr,
+    /// Cohere Transcribe 2B through transcribe.cpp (14 languages, highest accuracy).
+    Cohere,
     /// Moonshine through sherpa-onnx.
     Moonshine,
 }
@@ -97,6 +102,17 @@ pub fn remove_retired(app: &AppHandle) {
 pub const PARAKEET_V3_LANGUAGES: &[&str] = &[
     "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it", "lv", "lt",
     "mt", "pl", "pt", "ro", "ru", "sk", "sl", "es", "sv", "uk",
+];
+
+/// Qwen3-ASR's 30 supported languages (from upstream Qwen3-ASR model card).
+pub const QWEN3_ASR_LANGUAGES: &[&str] = &[
+    "ar", "cs", "da", "de", "el", "en", "es", "fa", "fi", "fil", "fr", "hi", "hu", "id", "it",
+    "ja", "ko", "mk", "ms", "nl", "pl", "pt", "ro", "ru", "sv", "th", "tr", "vi", "yue", "zh",
+];
+
+/// Cohere Transcribe 2B's 14 supported languages (from upstream model card & GGUF).
+pub const COHERE_LANGUAGES: &[&str] = &[
+    "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
 ];
 
 #[derive(Clone, Serialize)]
@@ -144,8 +160,20 @@ pub(crate) fn builtin_registry() -> Vec<ModelInfo> {
         provider: None,
     };
     // Parakeet TDT (NVIDIA, CC-BY-4.0) as a Q8_0 GGUF for transcribe.cpp.
-    let parakeet = |id: &str, name: &str, url: &str, size: u64, desc: &str, languages: &str, codes: &[&str]| ModelInfo {
+    let parakeet = |id: &str, name: &str, url: &str, size: u64, desc: &str, languages: &str, codes: &[&str], recommended: bool| ModelInfo {
         engine: SttEngine::Parakeet,
+        supported_languages: codes.iter().map(|c| c.to_string()).collect(),
+        ..m(id, name, ModelKind::Stt, url, size, desc, languages, recommended)
+    };
+    // Qwen3-ASR (Alibaba, Apache-2.0) as a Q8_0 GGUF for transcribe.cpp.
+    let qwen3_asr = |id: &str, name: &str, url: &str, size: u64, desc: &str, languages: &str, codes: &[&str]| ModelInfo {
+        engine: SttEngine::Qwen3Asr,
+        supported_languages: codes.iter().map(|c| c.to_string()).collect(),
+        ..m(id, name, ModelKind::Stt, url, size, desc, languages, false)
+    };
+    // Cohere Transcribe 2B (Cohere, Apache-2.0) as a Q8_0 GGUF for transcribe.cpp.
+    let cohere = |id: &str, name: &str, url: &str, size: u64, desc: &str, languages: &str, codes: &[&str]| ModelInfo {
+        engine: SttEngine::Cohere,
         supported_languages: codes.iter().map(|c| c.to_string()).collect(),
         ..m(id, name, ModelKind::Stt, url, size, desc, languages, false)
     };
@@ -240,14 +268,34 @@ pub(crate) fn builtin_registry() -> Vec<ModelInfo> {
             false,
         ),
         m(
+            "whisper-large-v3-turbo-q5",
+            "Whisper Large v3 Turbo (Compact Q5)",
+            ModelKind::Stt,
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+            574 * MB,
+            "Lightweight 99-language fallback: near Large v3 Turbo accuracy in a third of the disk and RAM.",
+            WHISPER_LANGS,
+            false,
+        ),
+        m(
             "whisper-large-v3-turbo",
             "Whisper Large v3 Turbo",
             ModelKind::Stt,
             "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
             1620 * MB,
-            "Recommended default: close to Large v3 accuracy at near-medium speed.",
+            "Strong 99-language fallback with vocabulary hints at near-medium speed.",
             WHISPER_LANGS,
-            true,
+            false,
+        ),
+        m(
+            "whisper-large-v3-q5",
+            "Whisper Large v3 (Compact Q5)",
+            ModelKind::Stt,
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin",
+            1080 * MB,
+            "High-accuracy 99-language model (Hindi/Urdu/Punjabi and accents) in ~1 GB.",
+            WHISPER_LANGS,
+            false,
         ),
         m(
             "whisper-large-v3",
@@ -255,7 +303,7 @@ pub(crate) fn builtin_registry() -> Vec<ModelInfo> {
             ModelKind::Stt,
             "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin",
             3100 * MB,
-            "Most accurate; slower. Best for hard audio and non-English (Hindi/Urdu/Punjabi).",
+            "Full-precision 99-language Whisper; slower. Best for hard audio and rare languages.",
             WHISPER_LANGS,
             false,
         ),
@@ -281,22 +329,63 @@ pub(crate) fn builtin_registry() -> Vec<ModelInfo> {
         ),
         // --- Parakeet TDT 0.6B (transcribe.cpp, GPU) ---
         parakeet(
+            "parakeet-tdt-0.6b-v3",
+            "Parakeet TDT v3 (25 European languages)",
+            "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/main/parakeet-tdt-0.6b-v3-Q8_0.gguf",
+            740 * MB,
+            "Recommended default: fast, word-timed, and beat Whisper Turbo by 4–8 WER points on meeting audio. NVIDIA, CC-BY-4.0.",
+            "25 European languages",
+            PARAKEET_V3_LANGUAGES,
+            true,
+        ),
+        parakeet(
             "parakeet-tdt-0.6b-v2",
             "Parakeet TDT v2 (English)",
             "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v2-gguf/resolve/main/parakeet-tdt-0.6b-v2-Q8_0.gguf",
             730 * MB,
-            "Fast and accurate English: beat Large v3 Turbo on meeting audio in our tests at several times the speed. No vocabulary hints. NVIDIA, CC-BY-4.0.",
+            "Fast, word-timed English-only meeting model (~1% lower WER than v3 on English calls). NVIDIA, CC-BY-4.0.",
             EN_ONLY,
             &["en"],
+            false,
         ),
         parakeet(
-            "parakeet-tdt-0.6b-v3",
-            "Parakeet TDT v3 (European languages)",
-            "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/main/parakeet-tdt-0.6b-v3-Q8_0.gguf",
-            740 * MB,
-            "Fast and accurate in 25 European languages; keeps fillers like \"uh\" and spells out numbers. Other languages need a Whisper model. NVIDIA, CC-BY-4.0.",
-            "25 European languages",
-            PARAKEET_V3_LANGUAGES,
+            "parakeet-unified-en-0.6b",
+            "Parakeet Unified EN 0.6B (English SOTA)",
+            "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/main/parakeet-unified-en-0.6b-Q8_0.gguf",
+            731 * MB,
+            "Newest English Parakeet (5.9% Open ASR avg WER): word-timed, streaming-fast, and sharper than v2/v3 on English calls. NVIDIA, CC-BY-4.0.",
+            EN_ONLY,
+            &["en"],
+            false,
+        ),
+        // --- Qwen3-ASR (transcribe.cpp, GPU, 30 languages + context prompting) ---
+        qwen3_asr(
+            "qwen3-asr-0.6b",
+            "Qwen3-ASR 0.6B (30 languages, fast)",
+            "https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf",
+            850 * MB,
+            "Very fast multilingual speech model with attendee & glossary prompting (English, Hindi, Chinese, Japanese, Arabic, European). Apache-2.0.",
+            "30 languages (incl. Hindi, CJK, Arabic, EU)",
+            QWEN3_ASR_LANGUAGES,
+        ),
+        qwen3_asr(
+            "qwen3-asr-1.7b",
+            "Qwen3-ASR 1.7B (30 languages, high accuracy)",
+            "https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf/resolve/main/Qwen3-ASR-1.7B-Q8_0.gguf",
+            2190 * MB,
+            "High-accuracy local speech model for noisy rooms, accents, and multilingual meetings; uses attendee & glossary hints. Apache-2.0.",
+            "30 languages (incl. Hindi, CJK, Arabic, EU)",
+            QWEN3_ASR_LANGUAGES,
+        ),
+        // --- Cohere Transcribe 2B (transcribe.cpp, GPU, 14 languages, SOTA accuracy) ---
+        cohere(
+            "cohere-transcribe-03-2026",
+            "Cohere Transcribe 2B (14 languages, highest accuracy)",
+            "https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf/resolve/main/cohere-transcribe-03-2026-Q8_0.gguf",
+            2411 * MB,
+            "Top-ranked open-source local ASR (5.4% Open ASR avg WER). Ideal for post-meeting accuracy passes or re-transcribing hard calls. Apache-2.0.",
+            "14 languages (EN, ES, FR, DE, IT, PT, NL, PL, EL, AR, JA, KO, VI, ZH)",
+            COHERE_LANGUAGES,
         ),
         // --- Text cleanup (llama.cpp GGUF) ---
         m(
@@ -481,16 +570,24 @@ pub(crate) fn builtin_registry() -> Vec<ModelInfo> {
             "English-first",
             false,
         ),
-        // --- Speaker diarization (sherpa-onnx) — meetings "who said what" ---
-        // Both are required together; the ids are referenced by name in the
-        // diarization command, so keep them stable.
+        // --- Speaker diarization — meetings "who said what" ---
+        m(
+            "diarize-sortformer",
+            "Speaker diarization (Sortformer v2.1, GPU)",
+            ModelKind::Diarize,
+            "https://huggingface.co/handy-computer/diar_streaming_sortformer_4spk-v2.1-gguf/resolve/main/diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf",
+            139 * MB,
+            "Neural frame-level speaker diarizer (up to 4 speakers) running on GPU via transcribe.cpp. Handles rapid back-and-forth turns.",
+            "Language-independent",
+            false,
+        ),
         m(
             "diarize-segmentation",
             "Speaker segmentation (pyannote)",
             ModelKind::Diarize,
             "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx",
             6 * MB,
-            "Finds speech and speaker-change points in a meeting.",
+            "Finds speech and speaker-change points in a meeting for offline neural diarization.",
             "Language-independent",
             true,
         ),
@@ -561,7 +658,9 @@ pub(crate) fn builtin_registry() -> Vec<ModelInfo> {
 /// IndicWhisper are left out: their language detection is not trustworthy.
 const FALLBACK_WHISPER: &[&str] = &[
     "whisper-large-v3-turbo",
+    "whisper-large-v3-turbo-q5",
     "whisper-large-v3",
+    "whisper-large-v3-q5",
     "whisper-medium",
     "whisper-small",
     "whisper-base",
@@ -673,7 +772,7 @@ fn cloud_info(
     }
 }
 
-pub fn all_models(app: &AppHandle) -> Result<Vec<ModelInfo>, String> {
+fn catalog_entries(app: &AppHandle) -> Result<Vec<ModelInfo>, String> {
     let mut models = builtin_registry();
     models.extend(crate::cloud::SPEECH_MODELS.iter().map(|m| {
         cloud_info(ModelKind::Stt, m.id, m.name, m.description, m.languages, m.provider)
@@ -682,18 +781,34 @@ pub fn all_models(app: &AppHandle) -> Result<Vec<ModelInfo>, String> {
         cloud_info(ModelKind::Llm, m.id, m.name, m.description, m.languages, m.provider)
     }));
     models.extend(load_custom_models(app)?);
+    Ok(models)
+}
+
+pub fn all_models(app: &AppHandle) -> Result<Vec<ModelInfo>, String> {
+    let mut models = catalog_entries(app)?;
+    // Query each cloud provider's secret at most once per listing instead of
+    // once per cloud model.
+    let mut provider_keys: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     for m in &mut models {
-        m.downloaded = is_downloaded(app, m);
+        m.downloaded = if let Some(provider) = &m.provider {
+            *provider_keys
+                .entry(provider.clone())
+                .or_insert_with(|| crate::cloud::has_key(provider))
+        } else {
+            is_downloaded(app, m)
+        };
     }
     Ok(models)
 }
 
 pub fn find_model(app: &AppHandle, id: &str) -> Result<ModelInfo, String> {
     let id = migrate_id(id);
-    all_models(app)?
+    let mut m = catalog_entries(app)?
         .into_iter()
         .find(|m| m.id == id)
-        .ok_or_else(|| format!("unknown model id: {id}"))
+        .ok_or_else(|| format!("unknown model id: {id}"))?;
+    m.downloaded = is_downloaded(app, &m);
+    Ok(m)
 }
 
 /// The language model `id` names: a downloaded GGUF, or a hosted model whose
@@ -916,25 +1031,47 @@ mod tests {
         let reg = builtin_registry();
         let v2 = reg.iter().find(|m| m.id == "parakeet-tdt-0.6b-v2").unwrap();
         let v3 = reg.iter().find(|m| m.id == "parakeet-tdt-0.6b-v3").unwrap();
-        for m in [v2, v3] {
+        let unified = reg.iter().find(|m| m.id == "parakeet-unified-en-0.6b").unwrap();
+        for m in [v2, v3, unified] {
             assert_eq!(m.engine, SttEngine::Parakeet);
             assert!(m.files.is_empty() && m.filename.ends_with("-Q8_0.gguf"));
-            assert!(!m.recommended);
         }
+        assert!(!v2.recommended);
+        assert!(!unified.recommended);
+        assert!(v3.recommended);
         assert_eq!(v2.supported_languages, ["en"]);
+        assert_eq!(unified.supported_languages, ["en"]);
         assert_eq!(v3.supported_languages.len(), 25);
         assert!(v3.supported_languages.iter().any(|l| l == "de"));
         assert!(!v3.supported_languages.iter().any(|l| l == "hi"));
+
+        let q06 = reg.iter().find(|m| m.id == "qwen3-asr-0.6b").unwrap();
+        let q17 = reg.iter().find(|m| m.id == "qwen3-asr-1.7b").unwrap();
+        for m in [q06, q17] {
+            assert_eq!(m.engine, SttEngine::Qwen3Asr);
+            assert!(m.files.is_empty() && m.filename.ends_with("-Q8_0.gguf"));
+            assert_eq!(m.supported_languages.len(), 30);
+            assert!(m.supported_languages.iter().any(|l| l == "hi"));
+            assert!(m.supported_languages.iter().any(|l| l == "ja"));
+        }
+
+        let coh = reg.iter().find(|m| m.id == "cohere-transcribe-03-2026").unwrap();
+        assert_eq!(coh.engine, SttEngine::Cohere);
+        assert!(coh.files.is_empty() && coh.filename.ends_with("-Q8_0.gguf"));
+        assert_eq!(coh.supported_languages.len(), 14);
+        assert!(coh.supported_languages.iter().any(|l| l == "en"));
+        assert!(coh.supported_languages.iter().any(|l| l == "ja"));
+        assert!(!coh.supported_languages.iter().any(|l| l == "hi"));
     }
 
     #[test]
-    fn whisper_turbo_stays_the_recommended_speech_model() {
+    fn parakeet_v3_is_the_recommended_speech_model() {
         let rec: Vec<_> = builtin_registry()
             .into_iter()
             .filter(|m| m.kind == ModelKind::Stt && m.recommended)
             .map(|m| m.id)
             .collect();
-        assert_eq!(rec, ["whisper-large-v3-turbo"]);
+        assert_eq!(rec, ["parakeet-tdt-0.6b-v3"]);
     }
 
     #[test]

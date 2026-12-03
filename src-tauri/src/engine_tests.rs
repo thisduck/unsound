@@ -39,6 +39,8 @@ fn engine_name(e: &asr::Engine) -> &'static str {
     match e {
         asr::Engine::Whisper(_) => "whisper",
         asr::Engine::Parakeet(_) => "parakeet",
+        asr::Engine::Qwen3Asr(_) => "qwen3-asr",
+        asr::Engine::Cohere(_) => "cohere",
         _ => "other",
     }
 }

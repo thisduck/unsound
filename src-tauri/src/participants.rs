@@ -613,7 +613,7 @@ mod tests {
         store::create_meeting(&db, &m).unwrap();
         let segs: Vec<store::Segment> = talk("them:0", 1_000, 8)
             .into_iter()
-            .map(|(speaker, start_ms, end_ms)| store::Segment { id: 0, speaker, source: "system".into(), start_ms, end_ms, text: "hi".into() })
+            .map(|(speaker, start_ms, end_ms)| store::Segment { id: 0, speaker, source: "system".into(), start_ms, end_ms, text: "hi".into(), words: Vec::new() })
             .collect();
         store::add_segments(&db, "m", &segs).unwrap();
         // No roster yet: nothing happens.

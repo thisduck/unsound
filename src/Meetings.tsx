@@ -68,6 +68,7 @@ export function Meetings({ stt, llm, language, models, onModelsChanged, onActiva
     return () => { active = false; };
   }, [openRequest]);
   const [phase, setPhase] = useState<Phase>("idle");
+  const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [work, setWork] = useState<MeetingWork[]>([]);
   const [warning, setWarning] = useState<string | null>(null);
@@ -107,7 +108,8 @@ export function Meetings({ stt, llm, language, models, onModelsChanged, onActiva
   // Meetings transcribe on this Mac; cloud speech models are for dictation.
   const sttModels = models.filter((m) => m.kind === "stt" && m.downloaded && !m.provider);
   const llmModels = models.filter((m) => m.kind === "llm" && m.downloaded);
-  const embModels = models.filter((m) => m.kind === "diarize" && m.id !== "diarize-segmentation" && m.downloaded);
+  const embModels = models.filter((m) => m.kind === "diarize" && m.id !== "diarize-segmentation" && m.id !== "diarize-sortformer" && m.downloaded);
+  const diarizeReady = embModels.length > 0 || models.some((m) => m.id === "diarize-sortformer" && m.downloaded);
   const meetStt =
     sttModels.find((m) => m.id === meetPrefs.speechModel) ?? sttModels.find((m) => m.id === stt?.id) ?? sttModels[0];
   const meetLlm = llmModels.find((m) => m.id === meetPrefs.summaryModel) ?? llm ?? llmModels[0];
@@ -176,6 +178,7 @@ export function Meetings({ stt, llm, language, models, onModelsChanged, onActiva
           api.getMeeting(meetingId).then((m) => { if (m) setSelected((cur) => cur?.id === m.id ? m : cur); }).catch(console.error);
         }
         if (meetingId !== liveIdRef.current) return;
+        if (segs.some((s) => s.source === "system")) setReleased(null);
         setLiveSegments((cur) => [...cur, ...segs]);
         setPartials((cur) => {
           const next = { ...cur };
@@ -330,7 +333,7 @@ export function Meetings({ stt, llm, language, models, onModelsChanged, onActiva
     }
   };
 
-  const summarize = async (id: string, modelId = meetLlm?.id) => {
+  const summarize = async (id: string, modelId = meetLlm?.id, template?: string) => {
     if (!modelId || summaryJobs.current.has(id)) return;
     const pending = work.find((w) => w.meetingId === id);
     if (pending && pending.state !== "complete") { setError("The transcript is still finishing. Write the summary when it's done."); return; }
@@ -338,7 +341,7 @@ export function Meetings({ stt, llm, language, models, onModelsChanged, onActiva
     summarizeAfter.current.delete(id);
     setSummaries((s) => ({ ...s, [id]: "" }));
     try {
-      const m = await api.summarizeMeeting(id, modelId);
+      const m = await api.summarizeMeeting(id, modelId, template ?? (meetPrefs.summaryTemplate || undefined));
       setSelected((cur) => (cur && cur.id === id ? { ...m, segments: m.segments } : cur));
     } catch (e) {
       setError(String(e));
@@ -428,6 +431,41 @@ export function Meetings({ stt, llm, language, models, onModelsChanged, onActiva
   const refreshWork = () => api.meetingWorkStatus().then(setWork).catch((e) => setError(String(e)));
   const retryWork = (id: string) => api.meetingRetry(id).then(refreshWork).catch((e) => setError(String(e)));
   const pauseWork = (id: string) => api.meetingPause(id).then(refreshWork).catch((e) => setError(String(e)));
+
+  const importAudio = async () => {
+    if (importing || !meetStt) return;
+    try {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const picked = await open({
+        multiple: false,
+        filters: [
+          { name: "Audio", extensions: ["wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "mp4", "caf", "mkv"] },
+        ],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      setImporting(true);
+      setError(null);
+      const id = crypto.randomUUID();
+      const m = await api.importMeetingAudio(
+        id,
+        picked,
+        meetStt.id,
+        meetLanguage || undefined,
+        meetLlm?.id,
+        meetEmbId,
+      );
+      selectedIdRef.current = m.id;
+      setSelected(m);
+      setTasks([]);
+      if (meetLlm && !summaryJobs.current.has(m.id)) summarizeAfter.current.set(m.id, meetLlm.id);
+      await refreshWork();
+      await refresh();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setImporting(false);
+    }
+  };
 
   /// The one record/stop control. Exactly one is on screen in every state.
   const recordControl = (variant: "stage" | "card" | "bar" | "small") => {
@@ -586,10 +624,14 @@ export function Meetings({ stt, llm, language, models, onModelsChanged, onActiva
           onTasks={setTasks}
           liveSummary={summaries[selected.id] ?? null}
           summarizing={summaries[selected.id] !== undefined}
-          onSummarize={() => summarize(selected.id)}
+          onSummarize={(template) => summarize(selected.id, undefined, template)}
+          defaultTemplate={meetPrefs.summaryTemplate ?? ""}
           llmId={meetLlm?.id}
           embId={meetEmbId}
-          diarizeReady={embModels.length > 0}
+          diarizeReady={diarizeReady}
+          sttModels={sttModels}
+          defaultSttId={meetStt?.id}
+          onWorkChanged={refreshWork}
           focusMs={focusMs}
           work={work.find((w) => w.meetingId === selected.id && w.state !== "complete")}
           onRetryWork={() => retryWork(selected.id)}
@@ -637,6 +679,11 @@ export function Meetings({ stt, llm, language, models, onModelsChanged, onActiva
           </div>
           <div className="record-card-actions">
             {detected && phase === "idle" && <button className="btn btn-stage-quiet" onClick={() => setDetected(null)}>Not now</button>}
+            {!detected && phase === "idle" && sttModels.length > 0 && (
+              <button className="btn btn-stage-outline" onClick={importAudio} disabled={importing}>
+                <Icon name="upload" /> {importing ? "Importing…" : "Import audio"}
+              </button>
+            )}
             {recordControl("card")}
           </div>
         </div>

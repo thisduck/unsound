@@ -38,6 +38,17 @@ pub struct Take {
     pub lang: Option<String>,
 }
 
+/// Word-level timing inside a segment (from word-timed engines like Parakeet),
+/// enabling exact word-boundary speaker splitting when neural diarization finds
+/// a mid-chunk speaker change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WordSpan {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+}
+
 /// One utterance in a meeting. `speaker` is a free-form label so today's
 /// "me"/"them" split extends to named or numbered participants later without a
 /// schema change. `source` records which channel it came from (mic vs. system
@@ -57,6 +68,8 @@ pub struct Segment {
     pub end_ms: i64,
     #[serde(default)]
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<WordSpan>,
 }
 
 fn default_speaker() -> String {
@@ -494,6 +507,24 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             PRAGMA user_version=8; COMMIT;")?;
     }
 
+    // Word-level timings on segments so neural diarization can split rapid
+    // mid-chunk speaker switches cleanly at exact word boundaries.
+    if version < 9 {
+        let has_words: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(segments)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let found = cols.filter_map(Result::ok).any(|c| c == "words");
+            found
+        };
+        if has_words {
+            conn.pragma_update(None, "user_version", 9)?;
+        } else {
+            conn.execute_batch("BEGIN;
+                ALTER TABLE segments ADD COLUMN words TEXT NOT NULL DEFAULT '';
+                PRAGMA user_version=9; COMMIT;")?;
+        }
+    }
+
     Ok(())
 }
 
@@ -625,15 +656,32 @@ pub fn add_segments(db: &Db, meeting_id: &str, segs: &[Segment]) -> Result<(), S
     let mut conn = db.0.lock().unwrap();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     for s in segs {
+        let words_json = encode_words(&s.words);
         tx.execute(
-            "INSERT INTO segments (meeting_id, speaker, source, start_ms, end_ms, text)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![meeting_id, s.speaker, s.source, s.start_ms, s.end_ms, s.text],
+            "INSERT INTO segments (meeting_id, speaker, source, start_ms, end_ms, text, words)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![meeting_id, s.speaker, s.source, s.start_ms, s.end_ms, s.text, words_json],
         )
         .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub(crate) fn encode_words(words: &[WordSpan]) -> String {
+    if words.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(words).unwrap_or_default()
+    }
+}
+
+fn parse_words(json: &str) -> Vec<WordSpan> {
+    if json.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(json).unwrap_or_default()
+    }
 }
 
 /// Record when a meeting ended (set by the backend when capture stops).
@@ -775,7 +823,7 @@ pub fn get_meeting(db: &Db, id: &str) -> Result<Option<Meeting>, String> {
     if let Some(m) = meeting.as_mut() {
         let mut stmt = conn
             .prepare(
-                "SELECT id, speaker, source, start_ms, end_ms, text
+                "SELECT id, speaker, source, start_ms, end_ms, text, words
                  FROM segments WHERE meeting_id = ?1 ORDER BY start_ms, id",
             )
             .map_err(|e| e.to_string())?;
@@ -788,6 +836,7 @@ pub fn get_meeting(db: &Db, id: &str) -> Result<Option<Meeting>, String> {
                     start_ms: r.get(3)?,
                     end_ms: r.get(4)?,
                     text: r.get(5)?,
+                    words: parse_words(&r.get::<_, String>(6)?),
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -948,6 +997,59 @@ pub fn update_segment_speakers(db: &Db, updates: &[(i64, String)]) -> Result<(),
     Ok(())
 }
 
+/// Atomically apply both in-place speaker relabels and word-boundary segment
+/// splits produced by neural frame diarization. User-corrected `manual:*`
+/// segments are never modified or split.
+pub fn apply_speaker_splits(
+    db: &Db,
+    meeting_id: &str,
+    relabels: &[(i64, String)],
+    splits: &[(i64, Vec<Segment>)],
+) -> Result<(), String> {
+    let mut conn = db.0.lock().unwrap();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    for (id, speaker) in relabels {
+        tx.execute(
+            "UPDATE segments SET speaker = ?2 WHERE id = ?1 AND meeting_id = ?3 AND speaker NOT LIKE 'manual:%'",
+            params![id, speaker, meeting_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    for (old_id, replacements) in splits {
+        if replacements.is_empty() {
+            continue;
+        }
+        let deleted = tx
+            .execute(
+                "DELETE FROM segments WHERE id = ?1 AND meeting_id = ?2 AND speaker NOT LIKE 'manual:%'",
+                params![old_id, meeting_id],
+            )
+            .map_err(|e| e.to_string())?;
+        if deleted == 0 {
+            continue;
+        }
+        for s in replacements {
+            let words_json = encode_words(&s.words);
+            tx.execute(
+                "INSERT INTO segments (meeting_id, speaker, source, start_ms, end_ms, text, words)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    meeting_id,
+                    s.speaker,
+                    s.source,
+                    s.start_ms,
+                    s.end_ms,
+                    s.text,
+                    words_json
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// User corrections get stable keys, so automatic re-clustering cannot undo them.
 /// `target` selects an existing identity; `name` creates a new one. Source audio
 /// and timestamps are never changed. All writes, including names, commit together.
@@ -984,6 +1086,69 @@ pub fn correct_speaker(db: &Db, meeting_id: &str, segment_id: i64, target: Optio
     tx.execute("DELETE FROM meeting_speakers WHERE meeting_id=?1 AND speaker IN (?2,?3)",params![meeting_id,old,key]).map_err(|e|e.to_string())?;
     tx.commit().map_err(|e|e.to_string())?;
     Ok(key)
+}
+
+/// Merge every segment of `from_speaker` into `into_speaker` for one meeting.
+/// Keeps `into_speaker`'s name (falling back to `from_speaker`'s name if
+/// `into_speaker` was unnamed) and drops stale centroids for both keys.
+pub fn merge_speakers(
+    db: &Db,
+    meeting_id: &str,
+    from_speaker: &str,
+    into_speaker: &str,
+) -> Result<(), String> {
+    if from_speaker.is_empty() || into_speaker.is_empty() || from_speaker == into_speaker {
+        return Err("Choose two different speakers to merge.".into());
+    }
+    let mut conn = db.0.lock().unwrap();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let changed = tx
+        .execute(
+            "UPDATE segments SET speaker = ?3 WHERE meeting_id = ?1 AND speaker = ?2",
+            params![meeting_id, from_speaker, into_speaker],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err("No transcript lines found for the speaker being merged.".into());
+    }
+    let into_name: Option<String> = tx
+        .query_row(
+            "SELECT name FROM speaker_names WHERE meeting_id = ?1 AND speaker = ?2",
+            params![meeting_id, into_speaker],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let from_name: Option<String> = tx
+        .query_row(
+            "SELECT name FROM speaker_names WHERE meeting_id = ?1 AND speaker = ?2",
+            params![meeting_id, from_speaker],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if into_name.as_deref().is_none_or(|n| n.trim().is_empty()) {
+        if let Some(name) = from_name.filter(|n| !n.trim().is_empty()) {
+            tx.execute(
+                "INSERT INTO speaker_names(meeting_id, speaker, name, source) VALUES (?1, ?2, ?3, 'user')
+                 ON CONFLICT(meeting_id, speaker) DO UPDATE SET name = excluded.name, source = 'user'",
+                params![meeting_id, into_speaker, name],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.execute(
+        "DELETE FROM speaker_names WHERE meeting_id = ?1 AND speaker = ?2",
+        params![meeting_id, from_speaker],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM meeting_speakers WHERE meeting_id = ?1 AND speaker IN (?2, ?3)",
+        params![meeting_id, from_speaker, into_speaker],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// A search result: one matching transcript line (with its position), or a
@@ -1786,7 +1951,7 @@ mod tests {
         }
         let db = open_path(&path).unwrap();
         let version: i64 = db.0.lock().unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         assert_eq!(
             speaker_names_with_source(&db, "m").unwrap()["them:0"],
             ("Priya".to_string(), "user".to_string())
@@ -1845,6 +2010,7 @@ mod tests {
                 start_ms: 61_000,
                 end_ms: 64_000,
                 text: "We decided the enterprise tier ships in March".into(),
+                words: Vec::new(),
             }],
         )
         .unwrap();

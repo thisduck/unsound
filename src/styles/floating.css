@@ -80,6 +80,11 @@
   color: var(--ink);
 }
 
+.fl-icon-btn.active {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--ink);
+}
+
 .fl-icon-btn:focus-visible,
 .fl-indicator-open:focus-visible {
   border-radius: 999px;
@@ -244,6 +249,43 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* Rolling live captions strip below the recording pill (352 × 148 window). */
+.fl-captions {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  cursor: pointer;
+}
+
+.fl-captions-who {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+
+.fl-captions-text {
+  font-size: 12.5px;
+  line-height: 17px;
+  color: var(--ink);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.fl-captions-text.partial {
+  color: var(--muted);
+}
+
+.fl-captions-empty {
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--faint);
 }
 
 /* ── call-detected prompt (360 × 120 window) ── */

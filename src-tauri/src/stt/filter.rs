@@ -260,6 +260,53 @@ pub fn sanitize_unscored(text: &str) -> String {
     sanitize_segment(text, 0.0)
 }
 
+/// Latin-script ISO 639-1 language codes where a tiny (<= 4 char) segment
+/// containing non-Latin alphabetic characters (e.g. Hangul `어.`, Cyrillic
+/// `Да.`, Kana/Han `うん。`) is a noise/crosstalk hallucination.
+const LATIN_LANGUAGES: &[&str] = &[
+    "af", "az", "bs", "ca", "cs", "cy", "da", "de", "en", "es", "et", "eu", "fi", "fr", "gl",
+    "hr", "hu", "id", "is", "it", "lt", "lv", "mi", "ms", "mt", "nl", "no", "pl", "pt", "ro",
+    "sk", "sl", "sv", "sw", "tl", "tr", "vi",
+];
+
+fn is_latin_or_common_letter(c: char) -> bool {
+    // Basic Latin, Latin-1 Supplement, Latin Extended-A/B, Latin Extended Additional,
+    // plus micro sign / script-neutral unit letters like µ.
+    matches!(
+        c,
+        'A'..='Z'
+            | 'a'..='z'
+            | '\u{00C0}'..='\u{024F}'
+            | '\u{1E00}'..='\u{1EFF}'
+            | '\u{00B5}'
+            | '\u{03BC}'
+    )
+}
+
+/// Drop tiny wrong-script noise hallucinations (<= 4 chars, e.g. `어.`, `Да.`,
+/// `うん。`) when the active meeting language is a known Latin-script language.
+/// Longer utterances and unknown/non-Latin languages are left untouched.
+pub fn drop_wrong_script_fragment(text: &str, language: Option<&str>) -> String {
+    let Some(lang) = language.map(str::trim).filter(|l| !l.is_empty() && *l != "auto") else {
+        return text.to_string();
+    };
+    let base = lang.split(['-', '_']).next().unwrap_or(lang).to_ascii_lowercase();
+    if !LATIN_LANGUAGES.contains(&base.as_str()) {
+        return text.to_string();
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 4 {
+        return text.to_string();
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_alphabetic() && !is_latin_or_common_letter(c))
+    {
+        return String::new();
+    }
+    text.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +405,22 @@ mod tests {
             sanitize_segment(" We ship Friday (maybe Monday).", 0.0),
             " We ship Friday (maybe Monday)."
         );
+    }
+
+    #[test]
+    fn drops_tiny_wrong_script_fragments_only_for_latin_languages() {
+        for bad in ["어.", "Да.", "うん。", "嗯。", "أ."] {
+            assert_eq!(drop_wrong_script_fragment(bad, Some("en")), "", "{bad}");
+            assert_eq!(drop_wrong_script_fragment(bad, Some("fr-CA")), "", "{bad}");
+        }
+        // Longer phrases, Latin words, units, and non-Latin/auto languages survive.
+        assert_eq!(drop_wrong_script_fragment("OK.", Some("en")), "OK.");
+        assert_eq!(drop_wrong_script_fragment("5µs", Some("en")), "5µs");
+        assert_eq!(drop_wrong_script_fragment("café", Some("fr")), "café");
+        assert_eq!(drop_wrong_script_fragment("Привет!", Some("en")), "Привет!");
+        assert_eq!(drop_wrong_script_fragment("うん。", Some("ja")), "うん。");
+        assert_eq!(drop_wrong_script_fragment("Да.", Some("auto")), "Да.");
+        assert_eq!(drop_wrong_script_fragment("어.", None), "어.");
     }
 
     #[test]

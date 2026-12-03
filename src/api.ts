@@ -30,7 +30,7 @@ export interface ModelInfo {
   /// ordinary single-file models.
   files?: string[];
   /// Speech engine (speech models only).
-  engine?: "whisper" | "parakeet" | "moonshine";
+  engine?: "whisper" | "parakeet" | "qwen3-asr" | "cohere" | "moonshine";
   /// Spoken languages a speech model can transcribe; empty = any.
   supportedLanguages?: string[];
   /// Hosted models only: who runs them (e.g. "fireworks"). `downloaded` is
@@ -140,8 +140,16 @@ export interface MeetingSettings {
   summaryModel: string;
   /// Meeting speech model; "" uses the dictation speech model.
   speechModel: string;
+  /// Optional local high-accuracy speech model to run automatically after a meeting ends.
+  postSpeechModel?: string;
   /// Meeting spoken language; null follows dictation, "" auto-detects.
   language: string | null;
+  /// Automatically run a local LLM transcript polish pass after recording ends.
+  polishTranscript?: boolean;
+  /// Default summary template id ("" | "one_on_one" | "standup" | "design_review" | "sales" | "interview").
+  summaryTemplate?: string;
+  /// Automatically stop recording after a cancellable countdown when the call ends.
+  autoStopOnCallEnd?: boolean;
 }
 
 /// A point from the notes written so far in a live meeting.
@@ -460,8 +468,12 @@ export const api = {
   deleteMeeting: async (id: string) => { await invoke<void>("delete_meeting", { id }); markUnsaved(id, false); },
   listMeetings: () => invoke<Meeting[]>("list_meetings"),
   getMeeting: (id: string) => invoke<Meeting | null>("get_meeting", { id }),
-  summarizeMeeting: (meetingId: string, modelId: string) =>
-    invoke<Meeting>("summarize_meeting", { meetingId, modelId }),
+  summarizeMeeting: (meetingId: string, modelId: string, template?: string) =>
+    invoke<Meeting>("summarize_meeting", { meetingId, modelId, template: template ?? null }),
+  saveTextFile: (path: string, content: string) =>
+    invoke<void>("save_text_file", { path, content }),
+  polishMeetingTranscript: (meetingId: string, modelId: string) =>
+    invoke<{ meeting: Meeting; editedCount: number }>("polish_meeting_transcript", { meetingId, modelId }),
   researchMeetings: (modelId: string, question: string, meetingId: string | null, history: ResearchTurn[]) =>
     invoke<ResearchAnswer>("research_meetings", { modelId, question, meetingId, history }),
   searchMeetings: (query: string) => invoke<SearchHit[]>("search_meetings", { query }),
@@ -489,6 +501,36 @@ export const api = {
       meetingId,
       embeddingModelId: embeddingModelId ?? null,
       numSpeakers: numSpeakers ?? null,
+    }),
+  mergeMeetingSpeakers: (meetingId: string, fromSpeaker: string, intoSpeaker: string) =>
+    invoke<Meeting>("merge_meeting_speakers", { meetingId, fromSpeaker, intoSpeaker }),
+  retranscribeMeeting: (
+    meetingId: string,
+    modelId: string,
+    language?: string,
+    embeddingModelId?: string,
+  ) =>
+    invoke<Meeting>("retranscribe_meeting", {
+      meetingId,
+      modelId,
+      language: language ?? null,
+      embeddingModelId: embeddingModelId ?? null,
+    }),
+  importMeetingAudio: (
+    meetingId: string,
+    path: string,
+    modelId: string,
+    language?: string,
+    llmModelId?: string,
+    embeddingModelId?: string,
+  ) =>
+    invoke<Meeting>("import_meeting_audio", {
+      meetingId,
+      path,
+      modelId,
+      language: language ?? null,
+      llmModelId: llmModelId ?? null,
+      embeddingModelId: embeddingModelId ?? null,
     }),
   meetingClip: (meetingId: string, startMs: number, endMs: number) =>
     invoke<ArrayBuffer>("meeting_clip", { meetingId, startMs, endMs }),

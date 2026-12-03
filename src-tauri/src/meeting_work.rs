@@ -56,6 +56,50 @@ pub fn begin(
     tx.commit().map_err(|e| e.to_string())
 }
 
+/// Reset a finished meeting's transcript, extraction chunks, speaker centroids,
+/// and transcription jobs atomically so saved audio can be re-transcribed with
+/// a different speech model or language.
+pub fn reset_for_retranscribe(
+    db: &Db,
+    id: &str,
+    model: &str,
+    language: Option<&str>,
+    embedding: &str,
+) -> Result<(), String> {
+    let mut conn = db.0.lock().unwrap();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM segments WHERE meeting_id=?1", [id])
+        .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM meeting_chunks WHERE meeting_id=?1", [id])
+        .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM meeting_speakers WHERE meeting_id=?1", [id])
+        .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM transcription_jobs WHERE meeting_id=?1", [id])
+        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM speaker_names WHERE meeting_id=?1 AND speaker != 'me'",
+        [id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE meetings SET stt_model=?2, lang=?3 WHERE id=?1",
+        params![id, model, language],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO meeting_work(meeting_id,state,embedding_model,error,warning)
+         VALUES (?1,'finishing',?2,'','')
+         ON CONFLICT(meeting_id) DO UPDATE SET
+            state='finishing',
+            embedding_model=excluded.embedding_model,
+            error='',
+            warning=''",
+        params![id, embedding],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
 pub fn embedding_model(db: &Db, id: &str) -> Result<String, String> {
     db.0.lock()
         .unwrap()
@@ -239,6 +283,10 @@ pub fn next(db: &Db, id: &str) -> Result<Option<Job>, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Do not glue two Whisper turns together across a real silence longer than
+/// 3 seconds (prevents unrelated moments from sharing one decoder window).
+const MAX_BATCH_GAP_SAMPLES: i64 = 3 * 16_000;
+
 /// Fetch only bounded metadata; preserve Whisper batching without loading a
 /// backlog into memory. Other engines request a single job.
 pub fn next_batch(db: &Db, id: &str, batch: bool, gap: i64) -> Result<Vec<Job>, String> {
@@ -267,8 +315,12 @@ pub fn next_batch(db: &Db, id: &str, batch: bool, gap: i64) -> Result<Vec<Job>, 
     for row in rows {
         let job = row.map_err(|e| e.to_string())?;
         let size = job.end - job.start;
-        if let Some(first) = jobs.first() {
-            if !batch || job.source != first.source || total + size + gap > MAX_SAMPLES {
+        if let Some(prev) = jobs.last() {
+            if !batch
+                || job.source != prev.source
+                || job.start - prev.end > MAX_BATCH_GAP_SAMPLES
+                || total + size + gap > MAX_SAMPLES
+            {
                 break;
             }
             total += gap;
@@ -305,8 +357,9 @@ pub fn complete_batch(
         }
     }
     for s in segments {
-        tx.execute("INSERT INTO segments(meeting_id,speaker,source,start_ms,end_ms,text) VALUES (?1,?2,?3,?4,?5,?6)",
-            params![id,s.speaker,s.source,s.start_ms,s.end_ms,s.text]).map_err(|e|e.to_string())?;
+        let words_json = crate::store::encode_words(&s.words);
+        tx.execute("INSERT INTO segments(meeting_id,speaker,source,start_ms,end_ms,text,words) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![id,s.speaker,s.source,s.start_ms,s.end_ms,s.text,words_json]).map_err(|e|e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(true)
@@ -483,6 +536,27 @@ mod reliability_tests {
     }
 
     #[test]
+    fn reset_for_retranscribe_clears_old_segments_and_jobs_atomically() {
+        let (_dir, db) = fixture();
+        enqueue(&db, "m", "system", "them", 0, 16_000, false).unwrap();
+        let job = next(&db, "m").unwrap().unwrap();
+        assert!(complete(&db, "m", job.id, &[segment("old line")]).unwrap());
+        store::set_speaker_name(&db, "m", "me", "Adnan").unwrap();
+        store::set_speaker_name(&db, "m", "them:0", "Priya").unwrap();
+
+        reset_for_retranscribe(&db, "m", "qwen3-asr-1.7b", Some("en"), "diarize-embedding").unwrap();
+        let m = store::get_meeting(&db, "m").unwrap().unwrap();
+        assert!(m.segments.is_empty());
+        assert_eq!(m.stt_model, "qwen3-asr-1.7b");
+        assert_eq!(m.lang.as_deref(), Some("en"));
+        assert_eq!(m.speaker_names.get("me").map(String::as_str), Some("Adnan"));
+        assert!(!m.speaker_names.contains_key("them:0"));
+        assert!(next(&db, "m").unwrap().is_none());
+        let st = statuses(&db).unwrap();
+        assert_eq!(st[0].state, "finishing");
+    }
+
+    #[test]
     fn restart_fills_tail_and_gaps_without_repeating_completed_or_private_audio() {
         let (dir, db) = fixture();
         enqueue(&db, "m", "mic", "me", 16_000, 32_000, false).unwrap();
@@ -639,6 +713,20 @@ mod reliability_tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn whisper_batch_breaks_across_long_silence_gap() {
+        let (_dir, db) = fixture();
+        // Turn 1: 0..2s, Turn 2: 3..5s (1s gap -> batch together), Turn 3: 10..12s (5s gap -> new batch).
+        enqueue(&db, "m", "mic", "me", 0, 32_000, false).unwrap();
+        enqueue(&db, "m", "mic", "me", 48_000, 80_000, false).unwrap();
+        enqueue(&db, "m", "mic", "me", 160_000, 192_000, false).unwrap();
+
+        let batch = next_batch(&db, "m", true, 4800).unwrap();
+        assert_eq!(batch.len(), 2, "turns separated by 1s should batch, 5s gap must break");
+        assert_eq!(batch[0].start, 0);
+        assert_eq!(batch[1].start, 48_000);
     }
 
     #[test]

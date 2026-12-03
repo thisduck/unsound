@@ -52,6 +52,8 @@ pub enum Engine {
     Fixture(Arc<crate::meeting_fixture::Fixture>),
     Whisper(PathBuf),
     Parakeet(PathBuf),
+    Qwen3Asr(PathBuf),
+    Cohere(PathBuf),
     Moonshine(Moonshine),
 }
 
@@ -83,6 +85,8 @@ fn engine_for(info: &ModelInfo, path: PathBuf) -> Result<Engine, String> {
     Ok(match info.engine {
         SttEngine::Whisper => Engine::Whisper(path),
         SttEngine::Parakeet => Engine::Parakeet(path),
+        SttEngine::Qwen3Asr => Engine::Qwen3Asr(path),
+        SttEngine::Cohere => Engine::Cohere(path),
         SttEngine::Moonshine => Engine::Moonshine(Moonshine::new(&path)?),
     })
 }
@@ -114,7 +118,7 @@ pub fn warm(app: &AppHandle, model_id: &str) -> Result<(), String> {
     let st = app.state::<AppState>();
     match info.engine {
         SttEngine::Whisper => st.stt.warmup(&path),
-        SttEngine::Parakeet => st.parakeet.warmup(&path),
+        SttEngine::Parakeet | SttEngine::Qwen3Asr | SttEngine::Cohere => st.parakeet.warmup(&path),
         // Built per use; nothing to keep warm.
         SttEngine::Moonshine => Ok(()),
     }
@@ -301,13 +305,22 @@ fn text_part(text: String, n_samples: usize) -> Vec<(i64, i64, String)> {
     }
 }
 
-/// Parakeet text for a take: the filter Whisper output goes through, minus
-/// the parts that need a no-speech probability.
-fn parakeet_text(caches: Caches, path: &Path, samples: &[f32], stop: Option<&AtomicBool>) -> Result<String, String> {
+/// Parakeet / Qwen3-ASR / Cohere text for a take: the filter Whisper output
+/// goes through, minus the parts that need a no-speech probability.
+fn transcribe_cpp_text(
+    caches: Caches,
+    path: &Path,
+    samples: &[f32],
+    language: Option<&str>,
+    prompt: Option<&str>,
+    stop: Option<&AtomicBool>,
+) -> Result<String, String> {
     if samples.len() < 1600 || stt::is_effectively_silent(samples) {
         return Ok(String::new());
     }
-    let out = caches.parakeet.transcribe(path, samples, stop)?;
+    let out = caches
+        .parakeet
+        .transcribe_with(path, samples, language.map(base_language), prompt, stop)?;
     Ok(stt::sanitize_unscored(&out.text).trim().to_string())
 }
 
@@ -329,10 +342,47 @@ pub fn transcribe_parts_checked(
             if samples.len() < 1600 || stt::is_effectively_silent(samples) {
                 return Ok(Vec::new());
             }
-            let out = caches.parakeet.transcribe(path, samples, Some(&cancel))?;
+            let out = caches.parakeet.transcribe_with(path, samples, None, None, Some(&cancel))?;
             Ok(out.words.into_iter().map(|w| (w.start_ms, w.end_ms, w.text)).collect())
         }
-        Engine::Moonshine(m) => Ok(text_part(m.transcribe(samples), samples.len())),
+        Engine::Qwen3Asr(path) => {
+            if samples.len() < 1600 || stt::is_effectively_silent(samples) {
+                return Ok(Vec::new());
+            }
+            let out = caches.parakeet.transcribe_with(
+                path,
+                samples,
+                language.map(base_language),
+                prompt,
+                Some(&cancel),
+            )?;
+            let text = stt::drop_wrong_script_fragment(&stt::sanitize_unscored(&out.text), language)
+                .trim()
+                .to_string();
+            Ok(text_part(text, samples.len()))
+        }
+        Engine::Cohere(path) => {
+            if samples.len() < 1600 || stt::is_effectively_silent(samples) {
+                return Ok(Vec::new());
+            }
+            let out = caches.parakeet.transcribe_with(
+                path,
+                samples,
+                language.map(base_language),
+                None,
+                Some(&cancel),
+            )?;
+            let text = stt::drop_wrong_script_fragment(&stt::sanitize_unscored(&out.text), language)
+                .trim()
+                .to_string();
+            Ok(text_part(text, samples.len()))
+        }
+        Engine::Moonshine(m) => {
+            let text = stt::drop_wrong_script_fragment(&stt::sanitize_unscored(&m.transcribe(samples)), language)
+                .trim()
+                .to_string();
+            Ok(text_part(text, samples.len()))
+        }
     }
 }
 
@@ -344,6 +394,7 @@ pub struct PiecePart {
     pub start_ms: i64,
     pub end_ms: i64,
     pub text: String,
+    pub words: Vec<parakeet::Word>,
 }
 
 /// Silence between batched pieces, and before every piece (Whisper drops words
@@ -364,7 +415,8 @@ pub fn transcribe_pieces(
     for p in pieces {
         buf.extend(std::iter::repeat_n(0.0, PIECE_GAP_SAMPLES));
         let off = buf.len() as i64 * 1000 / RATE;
-        buf.extend_from_slice(p);
+        let conditioned = crate::audio_prep::condition_speech(p);
+        buf.extend_from_slice(&conditioned);
         spans.push((off, p.len() as i64 * 1000 / RATE));
     }
     let word_level = matches!(engine, Engine::Parakeet(_));
@@ -379,12 +431,15 @@ pub fn transcribe_pieces(
             .enumerate()
             .filter_map(|(piece, words)| {
                 let text = words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-                let text = stt::sanitize_unscored(&text).trim().to_string();
+                let text = stt::drop_wrong_script_fragment(&stt::sanitize_unscored(&text), language)
+                    .trim()
+                    .to_string();
                 (!text.is_empty()).then(|| PiecePart {
                     piece,
                     start_ms: words.first().unwrap().start_ms,
                     end_ms: words.last().unwrap().end_ms,
                     text,
+                    words,
                 })
             })
             .collect());
@@ -406,7 +461,13 @@ pub fn transcribe_pieces(
                 .unwrap_or(0);
             let (off, len) = spans[piece];
             let start_ms = (s - off).clamp(0, len);
-            PiecePart { piece, start_ms, end_ms: (e - off).clamp(0, len).max(start_ms), text }
+            PiecePart {
+                piece,
+                start_ms,
+                end_ms: (e - off).clamp(0, len).max(start_ms),
+                text,
+                words: Vec::new(),
+            }
         })
         .collect())
 }
@@ -427,7 +488,11 @@ pub fn transcribe_preview(
         Engine::Whisper(path) => {
             stt::transcribe_until(caches.stt, path, samples, language, initial_prompt, Some(stop))
         }
-        Engine::Parakeet(path) => parakeet_text(caches, path, samples, Some(&stop)),
+        Engine::Parakeet(path) => transcribe_cpp_text(caches, path, samples, None, None, Some(&stop)),
+        Engine::Qwen3Asr(path) => {
+            transcribe_cpp_text(caches, path, samples, language, initial_prompt, Some(&stop))
+        }
+        Engine::Cohere(path) => transcribe_cpp_text(caches, path, samples, language, None, Some(&stop)),
         Engine::Moonshine(_) => transcribe_text(caches, engine, samples, language, initial_prompt),
     }
 }
@@ -445,8 +510,12 @@ pub fn transcribe_text(
         Engine::Fixture(f) => f.transcribe(samples, &AtomicBool::new(false)),
         Engine::Whisper(path) => stt::transcribe(caches.stt, path, samples, language, initial_prompt),
         // As `stt::transcribe` reports it.
-        Engine::Parakeet(_) if samples.len() < 1600 => Err("recording is too short to transcribe".into()),
-        Engine::Parakeet(path) => parakeet_text(caches, path, samples, None),
+        Engine::Parakeet(_) | Engine::Qwen3Asr(_) | Engine::Cohere(_) if samples.len() < 1600 => {
+            Err("recording is too short to transcribe".into())
+        }
+        Engine::Parakeet(path) => transcribe_cpp_text(caches, path, samples, None, None, None),
+        Engine::Qwen3Asr(path) => transcribe_cpp_text(caches, path, samples, language, initial_prompt, None),
+        Engine::Cohere(path) => transcribe_cpp_text(caches, path, samples, language, None, None),
         Engine::Moonshine(m) => Ok(m.transcribe(samples)),
     }
 }

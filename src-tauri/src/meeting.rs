@@ -18,8 +18,13 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 /// How often the capture thread pulls new audio and lets the VADs emit
-/// finished speech segments.
-const POLL_MS: u64 = 1000;
+/// finished speech segments. 250 ms keeps live captions responsive while
+/// staying well below audio-buffer wrap windows.
+const POLL_MS: u64 = 250;
+/// Speech padding added around each Silero VAD segment on the saved audio clock
+/// so opening and closing syllables are not clipped.
+const VAD_PRE_PAD_SAMPLES: i64 = 4_800; // 300 ms at 16 kHz
+const VAD_POST_PAD_SAMPLES: i64 = 6_400; // 400 ms at 16 kHz
 const RATE: i64 = audio::WHISPER_SAMPLE_RATE as i64;
 /// Minimum in-progress audio before we bother emitting a partial (1s).
 const PARTIAL_MIN_SAMPLES: usize = audio::WHISPER_SAMPLE_RATE as usize;
@@ -698,18 +703,25 @@ pub fn command_active(app: &AppHandle) -> bool {
 }
 
 fn make_vad(vad_path: &PathBuf) -> Option<SileroVad> {
+    make_vad_with_silence(vad_path, 0.5)
+}
+
+fn make_vad_with_silence(vad_path: &PathBuf, min_silence_duration: f32) -> Option<SileroVad> {
     #[cfg(feature = "automation")]
     if vad_path.as_os_str().is_empty() {
         return None;
     }
     let config = SileroVadConfig {
         model: vad_path.to_string_lossy().to_string(),
-        // End a segment after 0.5s of silence; ignore <0.25s blips; cap a single
-        // segment at 20s so a long monologue is still fed to the model in pieces.
-        min_silence_duration: 0.5,
+        // Live capture ends a segment after 0.5s of silence; offline passes use
+        // 1.0s so natural mid-sentence pauses stay intact. Ignore <0.25s blips;
+        // cap a single segment at 20s so a long monologue is still fed in pieces.
+        // Slightly lower threshold (0.42) paired with StreamNormalizer catches
+        // quiet remote participants reliably.
+        min_silence_duration,
         min_speech_duration: 0.25,
         max_speech_duration: 20.0,
-        threshold: 0.5,
+        threshold: 0.42,
         sample_rate: audio::WHISPER_SAMPLE_RATE,
         window_size: 512,
         provider: None,
@@ -730,10 +742,16 @@ fn make_vad(vad_path: &PathBuf) -> Option<SileroVad> {
 /// One channel's VAD plus where its fed audio sits on the meeting clock.
 struct Channel {
     vad: Option<SileroVad>,
+    /// Gentle live loudness tracker so quiet voices trigger Silero VAD cleanly
+    /// without mutating the saved WAV audio.
+    normalizer: crate::audio_prep::StreamNormalizer,
     /// Audio since the last finalized segment (the in-progress utterance).
     pending: Vec<f32>,
     /// Meeting-clock sample index of the first sample fed to this VAD.
     offset: u64,
+    /// End sample of the most recently enqueued VAD segment (prevents overlap
+    /// when pre/post padding expands adjacent segments).
+    last_enqueued_end: i64,
     speaker: &'static str,
     source: &'static str,
     fed: u64,
@@ -758,18 +776,22 @@ fn run_capture(
     let mut storage_failed = false;
     let mut mic = Channel {
         vad: make_vad(&vad_path),
+        normalizer: crate::audio_prep::StreamNormalizer::new(),
         pending: Vec::new(),
         fed: 0,
         offset: 0,
+        last_enqueued_end: 0,
         speaker: "me",
         source: "mic",
     };
     #[allow(unused_mut, unused_variables)]
     let mut sys = Channel {
         vad: make_vad(&vad_path),
+        normalizer: crate::audio_prep::StreamNormalizer::new(),
         pending: Vec::new(),
         fed: 0,
         offset: sys_offset,
+        last_enqueued_end: sys_offset as i64,
         speaker: "them",
         source: "system",
     };
@@ -791,8 +813,8 @@ fn run_capture(
 
     loop {
         let mut waited = 0;
-        while waited < POLL_MS / 100 && !stop.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(100));
+        while waited < POLL_MS / 50 && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
             waited += 1;
         }
         #[cfg(feature = "automation")]
@@ -972,9 +994,11 @@ fn run_capture(
                             echo.system_lost();
                             sys = Channel {
                                 vad: make_vad(&vad_path),
+                                normalizer: crate::audio_prep::StreamNormalizer::new(),
                                 pending: Vec::new(),
                                 fed: 0,
                                 offset: mic_pos + echo.held(),
+                                last_enqueued_end: (mic_pos + echo.held()) as i64,
                                 speaker: "them",
                                 source: "system",
                             };
@@ -1040,25 +1064,35 @@ fn handle_channel(
     };
     if !new.is_empty() {
         ch.fed += new.len() as u64;
-        ch.pending.extend_from_slice(&new);
+        let conditioned = ch.normalizer.process(&new);
+        ch.pending.extend_from_slice(&conditioned);
         // Partials are disposable previews. Keep their memory bounded even
         // during long silence or uninterrupted speech; VAD owns final audio.
         let excess = ch.pending.len().saturating_sub(BATCH_MAX_SAMPLES);
         ch.pending.drain(..excess);
-        vad.accept_waveform(new);
+        vad.accept_waveform(conditioned);
     }
     if stopping {
         vad.flush();
     }
 
     let mut had_final = false;
+    let max_end = (ch.offset + ch.fed) as i64;
     while !vad.is_empty() {
         let seg = vad.front();
         vad.pop();
-        // seg.start indexes everything fed to this VAD; shift onto the clock.
-        let start = ch.offset as i64 + seg.start as i64;
+        // seg.start indexes everything fed to this VAD; shift onto the clock
+        // and pad 300ms before / 400ms after so opening & closing syllables
+        // aren't clipped, without overlapping the previously enqueued range.
+        let raw_start = ch.offset as i64 + seg.start as i64;
+        let raw_end = raw_start + seg.samples.len() as i64;
+        let start = (raw_start - VAD_PRE_PAD_SAMPLES)
+            .max(ch.offset as i64)
+            .max(ch.last_enqueued_end);
+        let end = (raw_end + VAD_POST_PAD_SAMPLES).min(max_end).max(start);
+        ch.last_enqueued_end = end;
         let base_ms = start * 1000 / RATE;
-        let end_ms = base_ms + seg.samples.len() as i64 * 1000 / RATE;
+        let end_ms = end * 1000 / RATE;
         had_final = true;
         let dur = (end_ms - base_ms).max(1);
         let hidden: i64 = exclusions
@@ -1071,7 +1105,7 @@ fn handle_channel(
             ch.source,
             ch.speaker,
             start,
-            (start + seg.samples.len() as i64).min((ch.offset + ch.fed) as i64),
+            end,
             hidden * 2 >= dur,
         )?;
     }
@@ -1162,6 +1196,10 @@ struct Live {
     dictionary: Vec<(String, String)>,
     wake_word: Option<String>,
     armed_until: Option<i64>,
+    /// Trailing ~220 chars of recently committed transcript text, fed as
+    /// rolling context to prompt-capable models (Whisper, Qwen3-ASR) so domain
+    /// terms and ongoing sentences stay coherent across chunk boundaries.
+    recent_context: String,
 }
 
 fn run_transcribe(
@@ -1202,7 +1240,9 @@ fn run_transcribe(
                 }
                 st.stt.warmup(path)
             }
-            asr::Engine::Parakeet(path) => st.parakeet.warmup(path),
+            asr::Engine::Parakeet(path) | asr::Engine::Qwen3Asr(path) | asr::Engine::Cohere(path) => {
+                st.parakeet.warmup(path)
+            }
             _ => Ok(()),
         };
         if let Err(e) = warmed {
@@ -1269,6 +1309,7 @@ fn run_transcribe(
             .then(|| s.assistant.wake_word.trim().to_string())
             .filter(|w| !w.is_empty()),
         armed_until: None,
+        recent_context: String::new(),
     };
     app.state::<AppState>().meeting.metrics.model_ready(&meeting_id,model_started.elapsed().as_millis() as u64);
     let mut prompt: Option<String> = people.prompt(&db, &meeting_id).map(Into::into);
@@ -1390,7 +1431,11 @@ fn run_transcribe(
                 people.after_batch(&app, &meeting_id);
             }
         } else if row.state == "finishing" {
+            if !recovering && maybe_queue_accuracy_pass(&app, &meeting_id, &model_id, &live) {
+                return Ok(()); // scheduler immediately runs the high-accuracy pass
+            }
             finish_speakers(&app, &mut live);
+            maybe_polish_meeting(&app, &meeting_id);
             return Ok(()); // scheduler publishes completion on its next pass
         } else {
             std::thread::sleep(Duration::from_millis(100));
@@ -1420,6 +1465,51 @@ fn pick_engine<'a>(
     }
 }
 
+const RECENT_CONTEXT_MAX_CHARS: usize = 220;
+
+/// Combine static attendee/glossary prompt with trailing committed transcript
+/// context so prompt-capable models (Whisper, Qwen3-ASR) preserve domain terms
+/// and ongoing sentences across chunk boundaries.
+fn build_live_prompt(base_prompt: Option<&str>, recent_context: &str) -> Option<String> {
+    let base = base_prompt.map(str::trim).filter(|s| !s.is_empty());
+    let ctx = recent_context.trim();
+    match (base, ctx.is_empty()) {
+        (Some(b), true) => Some(b.to_string()),
+        (None, false) => Some(ctx.to_string()),
+        (Some(b), false) => Some(format!("{b}\n{ctx}")),
+        (None, true) => None,
+    }
+}
+
+/// Append newly committed segments to the rolling transcript context buffer,
+/// keeping at most `RECENT_CONTEXT_MAX_CHARS` trimmed cleanly on a word boundary.
+fn append_recent_context(buf: &mut String, segs: &[Segment]) {
+    for seg in segs {
+        let t = seg.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !buf.is_empty() {
+            buf.push(' ');
+        }
+        buf.push_str(t);
+    }
+    let char_count = buf.chars().count();
+    if char_count > RECENT_CONTEXT_MAX_CHARS {
+        let drop_chars = char_count - RECENT_CONTEXT_MAX_CHARS;
+        if let Some((byte_idx, _)) = buf.char_indices().nth(drop_chars) {
+            let tail = &buf[byte_idx..];
+            // Advance past any partial leading word so the decoder never sees a cut token.
+            let clean = tail
+                .find(char::is_whitespace)
+                .map(|ws| tail[ws..].trim_start())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(tail);
+            *buf = clean.to_string();
+        }
+    }
+}
+
 /// Transcribe a batch of segments (one Whisper pass, or one Parakeet piece),
 /// then label, correct, scan for the wake word, persist and emit each line.
 #[allow(clippy::too_many_arguments)]
@@ -1437,12 +1527,13 @@ fn process_finals(
     maybe_lock_language(app, live, &batch);
     let engine = pick_engine(engine, fallback, selection, live)?;
     let pieces: Vec<&[f32]> = batch.iter().map(|p| p.samples.as_slice()).collect();
+    let effective_prompt = build_live_prompt(prompt, &live.recent_context);
     let parts = asr::transcribe_pieces(
         asr::Caches::of(&app.state::<AppState>()),
         engine,
         &pieces,
         live.language.as_deref(),
-        prompt,
+        effective_prompt.as_deref(),
         cancel.clone(),
     )?;
     if cancel.load(Ordering::Relaxed) {
@@ -1471,6 +1562,15 @@ fn process_finals(
         .into_iter()
         .map(|part| {
             let p = &batch[part.piece];
+            let words: Vec<store::WordSpan> = part
+                .words
+                .into_iter()
+                .map(|w| store::WordSpan {
+                    start_ms: p.base_ms + w.start_ms,
+                    end_ms: p.base_ms + w.end_ms,
+                    text: apply_dictionary(&w.text, &live.dictionary),
+                })
+                .collect();
             Segment {
                 id: 0,
                 speaker: labels[part.piece].clone(),
@@ -1478,6 +1578,7 @@ fn process_finals(
                 start_ms: p.base_ms + part.start_ms,
                 end_ms: p.base_ms + part.end_ms,
                 text: apply_dictionary(&part.text, &live.dictionary),
+                words,
             }
         })
         .collect();
@@ -1488,6 +1589,7 @@ fn process_finals(
     let db = app.state::<Db>();
     let committed=meeting_work::complete_batch(&db, &live.meeting_id, job_ids, &segs)?;
     if committed {
+        append_recent_context(&mut live.recent_context, &segs);
         let _ = app.emit(
             "meeting-segments",
             serde_json::json!({"meetingId":live.meeting_id,"segments":segs}),
@@ -1592,15 +1694,40 @@ fn note_voice_name(app: &AppHandle, live: &mut Live, key: usize) {
     }
 }
 
-/// End of meeting: merge phantom/duplicate speaker clusters, relabel the
-/// transcript to match, and store each speaker's voice centroid (so naming
-/// them later can remember the voice).
+/// End of meeting: upgrade to neural frame-level diarization (Sortformer or
+/// Pyannote) when installed, or consolidate online speaker clusters, relabel
+/// the transcript, and store each speaker's voice centroid. Also supports
+/// in-person mic-only meetings automatically.
 fn finish_speakers(app: &AppHandle, live: &mut Live) {
+    let has_neural = models::downloaded_model_path(app, "diarize-sortformer").is_ok()
+        || (models::downloaded_model_path(app, "diarize-segmentation").is_ok()
+            && !live.emb_model.is_empty());
+    let db = app.state::<Db>();
+    if has_neural {
+        if let Ok(Some(m)) = store::get_meeting(&db, &live.meeting_id) {
+            let has_sys = m.segments.iter().any(|s| s.source == "system");
+            let mic_ms: i64 = m
+                .segments
+                .iter()
+                .filter(|s| s.source == "mic")
+                .map(|s| (s.end_ms - s.start_ms).max(0))
+                .sum();
+            // Run neural diarization automatically on remote calls, or on
+            // in-person mic-only meetings with at least 20s of speech.
+            if has_sys || mic_ms >= 20_000 {
+                if let Err(e) = redetect_speakers(app, &live.meeting_id, &live.emb_model, None) {
+                    eprintln!("[meeting] post-meeting neural diarization skipped: {e}");
+                } else {
+                    crate::participants::name_speakers(app, &live.meeting_id, true);
+                    return;
+                }
+            }
+        }
+    }
     if live.embedder.is_none() {
         return;
     }
     let remap = live.tracker.consolidate();
-    let db = app.state::<Db>();
     if !remap.is_empty() {
         let pairs: Vec<(String, String)> = remap
             .iter()
@@ -1625,6 +1752,43 @@ fn finish_speakers(app: &AppHandle, live: &mut Live) {
     let _ = store::set_meeting_speakers(&db, &live.meeting_id, &rows);
     // Clusters are final now: re-derive names from the call's roster.
     crate::participants::name_speakers(app, &live.meeting_id, true);
+}
+
+/// Optional fast local post-meeting transcript polish pass when enabled in
+/// Meeting Settings. Never sends meeting audio/transcript to a cloud provider.
+fn maybe_polish_meeting(app: &AppHandle, meeting_id: &str) {
+    let s = settings::load(app);
+    if !s.meetings.polish_transcript {
+        return;
+    }
+    let all = match models::all_models(app) {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    let chosen_id = if !s.meetings.summary_model.is_empty() {
+        all.iter()
+            .find(|m| m.id == s.meetings.summary_model && m.downloaded && m.provider.is_none())
+            .map(|m| m.id.clone())
+    } else {
+        None
+    }
+    .or_else(|| {
+        all.iter()
+            .find(|m| m.kind == models::ModelKind::Llm && m.downloaded && m.provider.is_none() && m.recommended)
+            .or_else(|| all.iter().find(|m| m.kind == models::ModelKind::Llm && m.downloaded && m.provider.is_none()))
+            .map(|m| m.id.clone())
+    });
+    let Some(id) = chosen_id else {
+        return;
+    };
+    let Ok(model) = models::llm_model(app, &id) else {
+        return;
+    };
+    match crate::transcript_polish::polish_meeting(app, meeting_id, &model) {
+        Ok(n) if n > 0 => eprintln!("[meeting] polished {n} transcript lines locally"),
+        Ok(_) => {}
+        Err(e) => eprintln!("[meeting] transcript polish skipped: {e}"),
+    }
 }
 
 /// Apply the user's learned corrections ("pria" → "Priya") to meeting text:
@@ -1676,9 +1840,11 @@ fn run_notes(
 
 // ---- after the meeting --------------------------------------------------------
 
-/// Re-detect remote speakers for a finished meeting from its saved audio
-/// (optionally with a known count), relabel the transcript, and refresh the
-/// stored voice centroids.
+/// Re-detect speakers for a finished meeting from its saved audio (optionally
+/// with a known count), relabel the transcript, and refresh stored voice
+/// centroids. Supports both remote calls (system channel) and in-person
+/// meetings (mic-only fallback), preferring neural frame-level diarization
+/// (Sortformer or Pyannote) whenever installed.
 pub fn redetect_speakers(
     app: &AppHandle,
     meeting_id: &str,
@@ -1687,41 +1853,155 @@ pub fn redetect_speakers(
 ) -> Result<(), String> {
     let db = app.state::<Db>();
     let meeting = store::get_meeting(&db, meeting_id)?.ok_or("meeting not found")?;
-    let path = audio_store::system_path(app, meeting_id)?;
-    if !path.exists() {
-        return Err("no system audio was saved for this meeting".into());
-    }
-    let system: Vec<&Segment> = meeting
+    let sys_path = audio_store::system_path(app, meeting_id)?;
+    let mic_path = audio_store::mic_path(app, meeting_id)?;
+    let has_sys_segs = meeting.segments.iter().any(|s| s.source == "system");
+    let has_mic_segs = meeting.segments.iter().any(|s| s.source == "mic");
+
+    // Pick system channel for remote calls; fall back to mic channel for
+    // in-person meetings where no system audio was captured.
+    let (target_source, path) = if has_sys_segs && sys_path.exists() {
+        ("system", sys_path)
+    } else if has_mic_segs && mic_path.exists() {
+        ("mic", mic_path)
+    } else {
+        return Err("no saved audio was found for this meeting".into());
+    };
+
+    let target_segs: Vec<&Segment> = meeting
         .segments
         .iter()
-        .filter(|s| s.source == "system")
+        .filter(|s| s.source == target_source)
         .collect();
-    if system.is_empty() {
+    if target_segs.is_empty() {
         return Ok(());
     }
-    let spans: Vec<(i64, i64)> = system.iter().map(|s| (s.start_ms, s.end_ms)).collect();
-    let voiceprints: Vec<speakers::Voiceprint> = store::voiceprints(&db, emb_model)?
+    let spans: Vec<(i64, i64)> = target_segs.iter().map(|s| (s.start_ms, s.end_ms)).collect();
+    let emb_id = if emb_model.is_empty() {
+        "diarize-embedding"
+    } else {
+        emb_model
+    };
+    let voiceprints: Vec<speakers::Voiceprint> = store::voiceprints(&db, emb_id)?
         .into_iter()
         .map(|v| speakers::Voiceprint {
             name: v.name,
             embedding: speakers::decode(&v.embedding),
         })
         .collect();
-    let mut embedder = speakers::Embedder::new(&models::downloaded_model_path(app, emb_model)?)?;
-    let mut embeddings=Vec::with_capacity(spans.len());
-    for &(start,end) in &spans {
-        // The embedder needs at most ten seconds. Keep long recordings on disk.
-        let end=end.min(start+10_000);
-        let pcm=audio_store::read_samples(&path,start*16,end*16)?;
-        embeddings.push(embedder.embed(&pcm));
+    let emb_path = models::downloaded_model_path(app, emb_id).ok();
+    let sortformer_path = models::downloaded_model_path(app, "diarize-sortformer").ok();
+    let pyannote_path = models::downloaded_model_path(app, "diarize-segmentation").ok();
+
+    let total_samples = audio_store::sample_count(&path)?;
+    let total_ms = total_samples * 1000 / RATE;
+    // Cap whole-track neural diarization at 90 minutes to bound memory (~170 MB).
+    const MAX_NEURAL_MS: i64 = 90 * 60 * 1000;
+
+    let mut neural_turns: Option<(Vec<speakers::SpeakerTurn>, Vec<f32>)> = None;
+
+    // Tier 1: NVIDIA Sortformer v2.1 GGUF (GPU neural frame diarizer, up to 4 speakers).
+    if let Some(sf_path) = sortformer_path.filter(|_| num_speakers.is_none_or(|n| n <= 4) && total_ms > 0 && total_ms <= MAX_NEURAL_MS) {
+        if let Ok(full_pcm) = audio_store::read_range(&path, 0, total_ms) {
+            match speakers::diarize_sortformer(&sf_path, &full_pcm) {
+                Ok(turns) if !turns.is_empty() => {
+                    eprintln!("[speakers] Sortformer found {} turns on {target_source}", turns.len());
+                    neural_turns = Some((turns, full_pcm));
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("[speakers] Sortformer failed, falling back: {e}"),
+            }
+        }
     }
-    let (keys, centroids) = speakers::cluster_embeddings_with(&embeddings,&spans,num_speakers,&voiceprints,embedder.params());
-    let updates: Vec<(i64, String)> = system
-        .iter()
-        .zip(&keys)
-        .filter_map(|(s, k)| k.map(|k| (s.id, format!("them:{k}"))))
-        .collect();
-    store::update_segment_speakers(&db, &updates)?;
+
+    // Tier 2: Offline Pyannote Segmentation 3.0 + embedding model (arbitrary speaker count).
+    if neural_turns.is_none() {
+        if let (Some(seg_p), Some(ep)) = (pyannote_path.as_deref(), emb_path.as_deref()) {
+            if total_ms > 0 && total_ms <= MAX_NEURAL_MS {
+                if let Ok(full_pcm) = audio_store::read_range(&path, 0, total_ms) {
+                    match speakers::diarize_pyannote(seg_p, ep, &full_pcm, num_speakers) {
+                        Ok(turns) if !turns.is_empty() => {
+                            eprintln!("[speakers] Pyannote found {} turns on {target_source}", turns.len());
+                            neural_turns = Some((turns, full_pcm));
+                        }
+                        Ok(_) => {}
+                        Err(e) => eprintln!("[speakers] Pyannote failed, falling back: {e}"),
+                    }
+                }
+            }
+        }
+    }
+
+    let centroids = if let Some((turns, full_pcm)) = neural_turns {
+        let mut relabels: Vec<(i64, String)> = Vec::new();
+        let mut splits: Vec<(i64, Vec<Segment>)> = Vec::new();
+        let mut centroid_keys: Vec<Option<usize>> = Vec::new();
+        let mut centroid_spans: Vec<(i64, i64)> = Vec::new();
+
+        for seg in &target_segs {
+            match speakers::align_or_split_segment(seg, &turns) {
+                speakers::SegmentSplit::Single(Some(k)) => {
+                    relabels.push((seg.id, format!("them:{k}")));
+                    centroid_keys.push(Some(k));
+                    centroid_spans.push((seg.start_ms, seg.end_ms));
+                }
+                speakers::SegmentSplit::Single(None) => {}
+                speakers::SegmentSplit::Split(parts) => {
+                    let mut replacements = Vec::with_capacity(parts.len());
+                    for (k, start_ms, end_ms, text, words) in parts {
+                        centroid_keys.push(Some(k));
+                        centroid_spans.push((start_ms, end_ms));
+                        replacements.push(Segment {
+                            id: 0,
+                            speaker: format!("them:{k}"),
+                            source: seg.source.clone(),
+                            start_ms,
+                            end_ms,
+                            text,
+                            words,
+                        });
+                    }
+                    splits.push((seg.id, replacements));
+                }
+            }
+        }
+        store::apply_speaker_splits(&db, meeting_id, &relabels, &splits)?;
+        if let Some(ep) = emb_path.as_deref() {
+            speakers::Embedder::new(ep)
+                .map(|mut emb| {
+                    speakers::compute_span_centroids(&mut emb, &centroid_keys, &centroid_spans, &full_pcm)
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    } else {
+        // Tier 3: Per-segment embedding clustering (conditioned speech).
+        let ep = emb_path.ok_or("Download a speaker model in Settings › Models first.")?;
+        let mut embedder = speakers::Embedder::new(&ep)?;
+        let mut embeddings = Vec::with_capacity(spans.len());
+        for &(start, end) in &spans {
+            // The embedder needs at most ten seconds. Keep long recordings on disk.
+            let end = end.min(start + 10_000);
+            let pcm = audio_store::read_samples(&path, start * 16, end * 16)?;
+            let conditioned = crate::audio_prep::condition_speech(&pcm);
+            embeddings.push(embedder.embed(&conditioned));
+        }
+        let (keys, centroids) = speakers::cluster_embeddings_with(
+            &embeddings,
+            &spans,
+            num_speakers,
+            &voiceprints,
+            embedder.params(),
+        );
+        let updates: Vec<(i64, String)> = target_segs
+            .iter()
+            .zip(&keys)
+            .filter_map(|(s, k)| k.map(|k| (s.id, format!("them:{k}"))))
+            .collect();
+        store::update_segment_speakers(&db, &updates)?;
+        centroids
+    };
     // Old names referred to old clusters; keep only names matched by voice.
     for sp in meeting
         .speaker_names
@@ -1735,7 +2015,7 @@ pub fn redetect_speakers(
         .map(|(k, c, n, ms)| {
             (
                 format!("them:{k}"),
-                emb_model.to_string(),
+                emb_id.to_string(),
                 speakers::encode(c),
                 *n as i64,
                 *ms,
@@ -1810,6 +2090,311 @@ pub fn remember_voice(
         },
     )?;
     Ok(true)
+}
+
+/// Segment a saved 16 kHz mono WAV file using Silero VAD + speech conditioning
+/// and 300ms/400ms padding, enqueueing durable `transcription_jobs`. Falls back
+/// to quiet-cut windowing when Silero VAD is unavailable or detects nothing.
+fn enqueue_wav_with_vad(
+    db: &Db,
+    meeting_id: &str,
+    source: &str,
+    speaker: &str,
+    wav_path: &std::path::Path,
+    vad_path: Option<&PathBuf>,
+) -> Result<usize, String> {
+    let total = audio_store::sample_count(wav_path)?;
+    if total <= 0 {
+        return Ok(0);
+    }
+    meeting_work::saved(db, meeting_id, source, total)?;
+    let mut enqueued = 0usize;
+
+    if let Some(mut vad) = vad_path.and_then(|p| make_vad_with_silence(p, 1.0)) {
+        let mut norm = crate::audio_prep::StreamNormalizer::new();
+        let mut last_end: i64 = 0;
+        let total_ms = (total * 1000 / RATE).max(1);
+        // Stream through the WAV in 30-second slices so hour-long files never sit in RAM.
+        const SLICE_MS: i64 = 30_000;
+        let mut cur_ms = 0;
+        while cur_ms < total_ms {
+            let next_ms = (cur_ms + SLICE_MS).min(total_ms);
+            let slice = audio_store::read_range(wav_path, cur_ms, next_ms)?;
+            if !slice.is_empty() {
+                vad.accept_waveform(norm.process(&slice));
+            }
+            while !vad.is_empty() {
+                let seg = vad.front();
+                vad.pop();
+                let raw_start = seg.start as i64;
+                let raw_end = raw_start + seg.samples.len() as i64;
+                let start = (raw_start - VAD_PRE_PAD_SAMPLES).max(0).max(last_end);
+                let end = (raw_end + VAD_POST_PAD_SAMPLES).min(total).max(start);
+                if end > start {
+                    last_end = end;
+                    meeting_work::enqueue(db, meeting_id, source, speaker, start, end, false)?;
+                    enqueued += 1;
+                }
+            }
+            cur_ms = next_ms;
+        }
+        vad.flush();
+        while !vad.is_empty() {
+            let seg = vad.front();
+            vad.pop();
+            let raw_start = seg.start as i64;
+            let raw_end = raw_start + seg.samples.len() as i64;
+            let start = (raw_start - VAD_PRE_PAD_SAMPLES).max(0).max(last_end);
+            let end = (raw_end + VAD_POST_PAD_SAMPLES).min(total).max(start);
+            if end > start {
+                last_end = end;
+                meeting_work::enqueue(db, meeting_id, source, speaker, start, end, false)?;
+                enqueued += 1;
+            }
+        }
+    }
+
+    if enqueued == 0 {
+        meeting_work::recover_channel(db, meeting_id, source, total, Some(wav_path))?;
+        enqueued = 1;
+    }
+    Ok(enqueued)
+}
+
+/// Pure eligibility guard for the automatic two-stage "fast live, accurate
+/// final" post-pass. Prevents loops (when the meeting already used `post_id`),
+/// refuses cloud models, and skips when the detected language isn't supported
+/// by the configured accuracy model.
+fn should_run_accuracy_pass(
+    current_model_id: &str,
+    post_model_id: &str,
+    post_info: &models::ModelInfo,
+    detected_lang: Option<&str>,
+) -> bool {
+    let post = models::migrate_id(post_model_id.trim());
+    if post.is_empty() || models::migrate_id(current_model_id.trim()) == post {
+        return false;
+    }
+    if current_model_id.starts_with("e2e-real:")
+        || post_info.kind != models::ModelKind::Stt
+        || post_info.provider.is_some()
+    {
+        return false;
+    }
+    if let Some(lang) = detected_lang.map(str::trim).filter(|l| !l.is_empty()) {
+        if !post_info.supported_languages.is_empty() {
+            let base = lang.split(['-', '_']).next().unwrap_or(lang);
+            if !post_info.supported_languages.iter().any(|l| l == base) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// If the user configured a local post-meeting accuracy model different from
+/// the live model, reset the meeting's jobs with 1.0s-silence offline VAD so
+/// the scheduler immediately runs the higher-accuracy pass before diarization
+/// and local transcript polish.
+fn maybe_queue_accuracy_pass(
+    app: &AppHandle,
+    meeting_id: &str,
+    current_model_id: &str,
+    live: &Live,
+) -> bool {
+    #[cfg(feature = "automation")]
+    if crate::meeting_fixture::for_model(app, current_model_id).is_some() {
+        return false;
+    }
+    let s = settings::load(app);
+    let post_id = models::migrate_id(s.meetings.post_speech_model.trim());
+    if post_id.is_empty() {
+        return false;
+    }
+    let Ok(post_info) = models::find_model(app, post_id) else {
+        return false;
+    };
+    if !should_run_accuracy_pass(current_model_id, post_id, &post_info, live.language.as_deref()) {
+        return false;
+    }
+    if models::downloaded_model_path(app, post_id).is_err() {
+        return false;
+    }
+    match queue_retranscribe_jobs(
+        app,
+        meeting_id,
+        post_id,
+        live.language.clone(),
+        Some(live.emb_model.clone()),
+    ) {
+        Ok(()) => {
+            eprintln!("[meeting] queued post-meeting accuracy pass for {meeting_id} using {post_id}");
+            true
+        }
+        Err(e) => {
+            eprintln!("[meeting] post-meeting accuracy pass skipped for {meeting_id}: {e}");
+            false
+        }
+    }
+}
+
+/// Shared helper that resets segments/jobs and queues offline 1.0s-VAD jobs
+/// from the saved WAV files for `model_id`.
+fn queue_retranscribe_jobs(
+    app: &AppHandle,
+    meeting_id: &str,
+    model_id: &str,
+    language: Option<String>,
+    embedding_model: Option<String>,
+) -> Result<(), String> {
+    let model_id = models::migrate_id(model_id);
+    let info = models::find_model(app, model_id)?;
+    if info.provider.is_some() {
+        return Err("Meeting transcription must use a local speech model.".into());
+    }
+    models::downloaded_model_path(app, model_id)?;
+
+    let mic_path = audio_store::mic_path(app, meeting_id)?;
+    let sys_path = audio_store::system_path(app, meeting_id)?;
+    let has_mic = audio_store::sample_count(&mic_path)? > 0;
+    let has_sys = audio_store::sample_count(&sys_path)? > 0;
+    if !has_mic && !has_sys {
+        return Err("No saved audio was found for this meeting.".into());
+    }
+
+    let db = app.state::<Db>();
+    let emb = embedding_model
+        .filter(|e| !e.is_empty())
+        .or_else(|| meeting_work::embedding_model(&db, meeting_id).ok().filter(|e| !e.is_empty()))
+        .unwrap_or_else(|| settings::load(app).meetings.embedding_model);
+    let lang = language.filter(|l| !l.trim().is_empty());
+
+    meeting_work::reset_for_retranscribe(&db, meeting_id, model_id, lang.as_deref(), &emb)?;
+    let vad_path = models::downloaded_model_path(app, "vad-silero").ok();
+
+    if has_mic {
+        let _ = audio_store::repair(&mic_path);
+        enqueue_wav_with_vad(&db, meeting_id, "mic", "me", &mic_path, vad_path.as_ref())?;
+    }
+    if has_sys {
+        let _ = audio_store::repair(&sys_path);
+        enqueue_wav_with_vad(&db, meeting_id, "system", "them", &sys_path, vad_path.as_ref())?;
+    }
+
+    app.state::<AppState>().meeting.faults.lock().unwrap().remove(meeting_id);
+    let _ = app.emit("meeting-work-changed", meeting_id);
+    Ok(())
+}
+
+/// Re-transcribe a finished meeting from its saved WAV files using a chosen
+/// local speech model and optional language. Clears old segments atomically and
+/// queues durable work for the background worker (which also re-runs speaker
+/// diarization on completion).
+pub fn retranscribe(
+    app: &AppHandle,
+    meeting_id: &str,
+    model_id: &str,
+    language: Option<String>,
+    embedding_model: Option<String>,
+) -> Result<(), String> {
+    if active_meeting(app).as_deref() == Some(meeting_id) {
+        return Err("Stop recording before re-transcribing this meeting.".into());
+    }
+    let st = app.state::<AppState>();
+    if st
+        .meeting
+        .worker
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|w| w.id == meeting_id && !w.join.is_finished())
+    {
+        return Err("This meeting is already being transcribed.".into());
+    }
+    queue_retranscribe_jobs(app, meeting_id, model_id, language, embedding_model)
+}
+
+/// Import a local audio file (WAV, MP3, M4A, AAC, FLAC, OGG/Opus, MP4) as a
+/// meeting, save it on disk as 16 kHz mono WAV, and queue it for local
+/// transcription and speaker diarization.
+pub fn import_audio(
+    app: &AppHandle,
+    meeting_id: &str,
+    file_path: &std::path::Path,
+    model_id: &str,
+    language: Option<String>,
+    llm_model: Option<String>,
+    embedding_model: Option<String>,
+) -> Result<store::Meeting, String> {
+    let model_id = models::migrate_id(model_id);
+    let info = models::find_model(app, model_id)?;
+    if info.provider.is_some() {
+        return Err("Meeting transcription must use a local speech model.".into());
+    }
+    models::downloaded_model_path(app, model_id)?;
+
+    let samples = crate::audiofile::decode_to_samples(file_path)?;
+    if samples.len() < 1600 {
+        return Err("This audio file is too short to transcribe.".into());
+    }
+
+    let title = file_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.replace(['_', '-'], " ").split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Imported audio".into());
+    let now = crate::util::now_ms();
+    let duration_ms = samples.len() as i64 * 1000 / RATE;
+    let started_at = crate::util::iso_from_unix_ms(now - duration_ms);
+    let ended_at = crate::util::iso_from_unix_ms(now);
+    let lang = language.filter(|l| !l.trim().is_empty());
+
+    let db = app.state::<Db>();
+    let meeting = store::Meeting {
+        id: meeting_id.to_string(),
+        title,
+        started_at,
+        ended_at: Some(ended_at),
+        summary: String::new(),
+        content_revision: 0,
+        summary_stale: false,
+        notes: String::new(),
+        stt_model: info.name,
+        llm_model: llm_model.unwrap_or_default(),
+        lang: lang.clone(),
+        segments: Vec::new(),
+        segment_count: 0,
+        speaker_names: Default::default(),
+        attendees: Vec::new(),
+        participants: Default::default(),
+        marks: Vec::new(),
+        action_items: Vec::new(),
+        has_audio: true,
+    };
+    store::create_meeting(&db, &meeting)?;
+    if let Some(end) = meeting.ended_at.as_deref() {
+        store::set_meeting_ended(&db, meeting_id, end)?;
+    }
+
+    // Store imported audio as system audio so speaker diarization automatically
+    // separates every voice in the recording.
+    let sys_path = audio_store::system_path(app, meeting_id)?;
+    let mut writer = WavWriter::create(&sys_path)?;
+    writer.append(&samples)?;
+    writer.finish()?;
+
+    let emb = embedding_model
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| settings::load(app).meetings.embedding_model);
+    meeting_work::begin(&db, meeting_id, model_id, lang.as_deref(), &emb)?;
+    let vad_path = models::downloaded_model_path(app, "vad-silero").ok();
+    enqueue_wav_with_vad(&db, meeting_id, "system", "them", &sys_path, vad_path.as_ref())?;
+    meeting_work::state(&db, meeting_id, "finishing", "")?;
+
+    app.state::<AppState>().meeting.faults.lock().unwrap().remove(meeting_id);
+    let _ = app.emit("meeting-work-changed", meeting_id);
+    store::get_meeting(&db, meeting_id)?.ok_or_else(|| "imported meeting disappeared".into())
 }
 
 #[cfg(test)]
@@ -1947,5 +2532,78 @@ mod reliability_tests {
         assert_eq!(state.release_capture(Some("new")).unwrap().meeting_id, "new");
         assert!(!*state.recording.lock().unwrap());
         assert!(state.release_capture(Some("new")).is_none());
+    }
+
+    #[test]
+    fn rolling_live_prompt_combines_glossary_and_trims_cleanly() {
+        assert_eq!(build_live_prompt(None, ""), None);
+        assert_eq!(
+            build_live_prompt(Some("Attendees: Priya, Adnan."), ""),
+            Some("Attendees: Priya, Adnan.".into())
+        );
+
+        let mut ctx = String::new();
+        let seg = |text: &str| Segment {
+            id: 0,
+            speaker: "them:0".into(),
+            source: "system".into(),
+            start_ms: 0,
+            end_ms: 1000,
+            text: text.into(),
+            words: Vec::new(),
+        };
+        let long_text = "We are migrating the Kubernetes cluster from us-east-1 to eu-central-1 \
+            and verifying Sortformer diarization alongside Parakeet Unified and Cohere Transcribe \
+            with Café résumé UTF-8 terms across every meeting channel.";
+        append_recent_context(&mut ctx, &[seg(long_text), seg("Next step is latency testing.")]);
+        assert!(ctx.chars().count() <= RECENT_CONTEXT_MAX_CHARS);
+        assert!(ctx.ends_with("Next step is latency testing."));
+        // Should never start mid-word.
+        assert!(!ctx.starts_with(' '));
+        let combined = build_live_prompt(Some("Glossary: Sortformer."), &ctx).unwrap();
+        assert!(combined.starts_with("Glossary: Sortformer.\n"));
+        assert!(combined.ends_with("Next step is latency testing."));
+    }
+
+    #[test]
+    fn accuracy_pass_guard_prevents_loops_cloud_and_language_mismatch() {
+        let reg = models::builtin_registry();
+        let cohere = reg
+            .iter()
+            .find(|m| m.id == "cohere-transcribe-03-2026")
+            .unwrap()
+            .clone();
+        // Normal fast-live -> accurate-final upgrade.
+        assert!(should_run_accuracy_pass(
+            "parakeet-tdt-0.6b-v3",
+            "cohere-transcribe-03-2026",
+            &cohere,
+            Some("en-US")
+        ));
+        // Same model must NOT re-trigger (prevents infinite loop).
+        assert!(!should_run_accuracy_pass(
+            "cohere-transcribe-03-2026",
+            "cohere-transcribe-03-2026",
+            &cohere,
+            Some("en")
+        ));
+        // Empty setting -> off.
+        assert!(!should_run_accuracy_pass("parakeet-tdt-0.6b-v3", "", &cohere, Some("en")));
+        // Unsupported language (Hindi not in Cohere's 14 languages) -> skip.
+        assert!(!should_run_accuracy_pass(
+            "parakeet-tdt-0.6b-v3",
+            "cohere-transcribe-03-2026",
+            &cohere,
+            Some("hi")
+        ));
+        // Cloud model -> never allowed for meetings.
+        let mut cloud = cohere.clone();
+        cloud.provider = Some("groq".into());
+        assert!(!should_run_accuracy_pass(
+            "parakeet-tdt-0.6b-v3",
+            "cohere-transcribe-03-2026",
+            &cloud,
+            Some("en")
+        ));
     }
 }

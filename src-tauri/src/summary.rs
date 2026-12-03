@@ -240,7 +240,12 @@ fn is_empty_facts(facts: &str) -> bool {
 /// Summarize a meeting: bring extractions up to date (usually just the last
 /// stretch), compose and validate notes and action items, then save them together.
 /// Publishes validated text on `meeting-summary-token` and titles untitled meetings.
-pub fn summarize(app: &AppHandle, meeting_id: &str, model: &llm::Model) -> Result<String, String> {
+pub fn summarize_with_template(
+    app: &AppHandle,
+    meeting_id: &str,
+    model: &llm::Model,
+    template: Option<&str>,
+) -> Result<String, String> {
     let db = app.state::<Db>();
     if crate::meeting_work::statuses(&db)?.iter().any(|w| w.meeting_id==meeting_id && (w.pending>0 || w.state=="recording")) {
         return Err("The transcript is still incomplete. Finish or retry saved audio before writing notes.".into());
@@ -259,10 +264,17 @@ pub fn summarize(app: &AppHandle, meeting_id: &str, model: &llm::Model) -> Resul
     let (summary,items)=if facts.facts.is_empty() {
         (format!("## Your notes\n\n{}",meeting.notes.trim()),Vec::new())
     } else {
+        let s = crate::settings::load(app);
+        let tpl = template
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                let def = s.meetings.summary_template.trim();
+                (!def.is_empty()).then_some(def)
+            });
         let names = crate::participants::prompt_names(&meeting.attendees, &meeting.participants);
-        let terms = crate::glossary::dictionary_terms(&crate::settings::load(app));
+        let terms = crate::glossary::dictionary_terms(&s);
         let material = notes_quality::compose_material(&facts,&meeting) + &spelling_reference(&names, &terms);
-        let messages=[("system",notes_quality::COMPOSE_PROMPT.to_string()),("user",material)];
+        let messages=[("system",notes_quality::compose_prompt(tpl)),("user",material)];
         let value=llm::chat_json(&st.llm,model,&messages,&notes_quality::compose_schema(&facts),3500)?;
         notes_quality::compose(value,&facts,&meeting)?
     };
@@ -303,6 +315,7 @@ mod tests {
             start_ms,
             end_ms: start_ms + 2000,
             text: text.into(),
+            words: Vec::new(),
         }
     }
 
@@ -378,6 +391,7 @@ mod tests {
                 start_ms: sec * 1000,
                 end_ms: sec * 1000 + 6000,
                 text: t.to_string(),
+                words: Vec::new(),
             })
             .collect()
     }

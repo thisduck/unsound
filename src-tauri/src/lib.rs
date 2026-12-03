@@ -1,6 +1,7 @@
 mod agent;
 mod asr;
 pub mod audio;
+pub mod audio_prep;
 pub mod audiofile;
 pub mod calendar;
 mod audio_store;
@@ -34,10 +35,11 @@ mod permissions;
 #[allow(dead_code)]
 mod secrets;
 mod settings;
-mod speakers;
+pub mod speakers;
 mod store;
 pub mod stt;
 mod summary;
+mod transcript_polish;
 mod notes_quality;
 mod participants;
 pub mod parakeet;
@@ -786,6 +788,16 @@ fn correct_meeting_speaker(app: AppHandle, meeting_id: String, segment_id: i64, 
 }
 
 #[tauri::command]
+fn merge_meeting_speakers(app: AppHandle, meeting_id: String, from_speaker: String, into_speaker: String) -> Result<Meeting, String> {
+    if meeting::active_meeting(&app).as_deref() == Some(&meeting_id) {
+        return Err("Stop recording before merging speakers.".into());
+    }
+    let db = app.state::<Db>();
+    store::merge_speakers(&db, &meeting_id, &from_speaker, &into_speaker)?;
+    full_meeting(&app, &db, &meeting_id)
+}
+
+#[tauri::command]
 fn set_meeting_summary(db: State<Db>, id: String, summary: String) -> Result<(), String> {
     store::set_meeting_summary(&db, &id, &summary)
 }
@@ -888,16 +900,66 @@ fn get_meeting(app: AppHandle, db: State<Db>, id: String) -> Result<Option<Meeti
 /// `meeting-summary-token`), extract action items, title it if untitled.
 /// Returns the updated meeting.
 #[tauri::command]
-async fn summarize_meeting(app: AppHandle, meeting_id: String, model_id: String) -> Result<Meeting, String> {
+async fn summarize_meeting(
+    app: AppHandle,
+    meeting_id: String,
+    model_id: String,
+    template: Option<String>,
+) -> Result<Meeting, String> {
     let _work = updates::work_permit()?;
     let model = models::llm_model(&app, &model_id)?;
     let worker = app.clone();
     let id = meeting_id.clone();
-    tauri::async_runtime::spawn_blocking(move || summary::summarize(&worker, &id, &model))
-        .await
-        .map_err(|e| e.to_string())??;
+    tauri::async_runtime::spawn_blocking(move || {
+        summary::summarize_with_template(&worker, &id, &model, template.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let db = app.state::<Db>();
     full_meeting(&app, &db, &meeting_id)
+}
+
+/// Write exported meeting text (Markdown, TXT, SRT, JSON) to a user-chosen
+/// path from the native Save dialog.
+#[tauri::command]
+fn save_text_file(path: String, content: String) -> Result<(), String> {
+    std::fs::write(&path, content).map_err(|e| format!("Could not save file: {e}"))
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PolishResult {
+    meeting: Meeting,
+    edited_count: usize,
+}
+
+/// Conservatively polish a meeting transcript using a local LLM to fix proper
+/// nouns, glossary terms, punctuation, and spelled-out numbers without
+/// paraphrasing.
+#[tauri::command]
+async fn polish_meeting_transcript(
+    app: AppHandle,
+    meeting_id: String,
+    model_id: String,
+) -> Result<PolishResult, String> {
+    let _work = updates::work_permit()?;
+    if meeting::active_meeting(&app).as_deref() == Some(&meeting_id) {
+        return Err("Stop recording before polishing the transcript.".into());
+    }
+    let model = models::llm_model(&app, &model_id)?;
+    let worker = app.clone();
+    let id = meeting_id.clone();
+    let edited_count = tauri::async_runtime::spawn_blocking(move || {
+        transcript_polish::polish_meeting(&worker, &id, &model)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let db = app.state::<Db>();
+    let meeting = full_meeting(&app, &db, &meeting_id)?;
+    Ok(PolishResult {
+        meeting,
+        edited_count,
+    })
 }
 
 /// Research a question with read-only search and transcript tools; return checked sources.
@@ -1013,6 +1075,56 @@ async fn diarize_meeting(
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| "diarize-embedding".into());
         meeting::redetect_speakers(&app, &meeting_id, &emb, num_speakers)?;
+        let db = app.state::<Db>();
+        full_meeting(&app, &db, &meeting_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Re-transcribe a finished meeting from its saved audio with another local
+/// speech model or language.
+#[tauri::command]
+async fn retranscribe_meeting(
+    app: AppHandle,
+    meeting_id: String,
+    model_id: String,
+    language: Option<String>,
+    embedding_model_id: Option<String>,
+) -> Result<Meeting, String> {
+    let _work = updates::work_permit()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        meeting::retranscribe(&app, &meeting_id, &model_id, language, embedding_model_id)?;
+        let db = app.state::<Db>();
+        full_meeting(&app, &db, &meeting_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Import a local audio file as a new meeting and start local transcription
+/// and speaker diarization.
+#[tauri::command]
+async fn import_meeting_audio(
+    app: AppHandle,
+    meeting_id: String,
+    path: String,
+    model_id: String,
+    language: Option<String>,
+    llm_model_id: Option<String>,
+    embedding_model_id: Option<String>,
+) -> Result<Meeting, String> {
+    let _work = updates::work_permit()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        meeting::import_audio(
+            &app,
+            &meeting_id,
+            std::path::Path::new(&path),
+            &model_id,
+            language,
+            llm_model_id,
+            embedding_model_id,
+        )?;
         let db = app.state::<Db>();
         full_meeting(&app, &db, &meeting_id)
     })
@@ -1728,6 +1840,7 @@ pub fn run() {
             update_meeting_notes,
             set_speaker_name,
             correct_meeting_speaker,
+            merge_meeting_speakers,
             set_meeting_summary,
             update_segment_text,
             replace_in_meeting,
@@ -1738,6 +1851,8 @@ pub fn run() {
             meeting_live_notes,
             show_main_window,
             summarize_meeting,
+            save_text_file,
+            polish_meeting_transcript,
             research_meetings,
             search_meetings,
             meeting_start,
@@ -1748,6 +1863,8 @@ pub fn run() {
             meeting_pause,
             meeting_retry,
             diarize_meeting,
+            retranscribe_meeting,
+            import_meeting_audio,
             meeting_clip,
             add_mark,
             delete_mark,

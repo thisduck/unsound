@@ -7,11 +7,10 @@
 //!
 //! Prints numbers only — never transcript text.
 
-#[path = "../src/speakers.rs"]
-#[allow(dead_code)]
-mod speakers;
-
-use speakers::{cluster_embeddings_with, cosine, decode, encode, match_voiceprint, Embedder, Params, SpeakerTracker, Voiceprint};
+use unsound_lib::speakers::{
+    cluster_embeddings_with, cosine, decode, encode, match_voiceprint, Embedder, Params,
+    SpeakerTracker, Voiceprint,
+};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 

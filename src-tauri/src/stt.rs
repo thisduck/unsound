@@ -4,10 +4,10 @@ use std::sync::{Arc, Mutex};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
 
 mod filter;
-pub(crate) use filter::sanitize_unscored;
+pub(crate) use filter::{drop_wrong_script_fragment, sanitize_unscored};
 use filter::{collapse_repetitions, sanitize_segment};
 
-const SILENCE_PEAK_THRESHOLD: f32 = 0.005;
+const SILENCE_PEAK_THRESHOLD: f32 = 0.002;
 /// Below this, a background language guess is discarded and the final
 /// transcription detects the language itself, as it would without one.
 const LANGUAGE_MIN_PROBABILITY: f32 = 0.5;
@@ -35,10 +35,11 @@ fn n_threads() -> i32 {
         .min(8)
 }
 
-/// Decoding parameters shared by every Whisper call (and `examples/stt_bench`),
-/// so they cannot drift apart. Greedy, no conditioning on previous text.
-pub fn decode_params<'a, 'b>(n_threads: i32, language: Option<&'a str>) -> FullParams<'a, 'b> {
-    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+fn configure_common_params<'a, 'b>(
+    mut params: FullParams<'a, 'b>,
+    n_threads: i32,
+    language: Option<&'a str>,
+) -> FullParams<'a, 'b> {
     params.set_n_threads(n_threads);
     params.set_language(language);
     params.set_translate(false);
@@ -53,6 +54,37 @@ pub fn decode_params<'a, 'b>(n_threads: i32, language: Option<&'a str>) -> FullP
     params
 }
 
+/// Decoding parameters shared by dictation calls (and `examples/stt_bench`),
+/// so they cannot drift apart. Greedy, no conditioning on previous text.
+pub fn decode_params<'a, 'b>(n_threads: i32, language: Option<&'a str>) -> FullParams<'a, 'b> {
+    configure_common_params(
+        FullParams::new(SamplingStrategy::Greedy { best_of: 1 }),
+        n_threads,
+        language,
+    )
+}
+
+/// Meeting Whisper decoding parameters: uses lightweight beam search (beam=2)
+/// for noticeably higher conversational accuracy on Metal without hurting
+/// real-time speed, plus entropy/logprob/no-speech thresholds and temperature
+/// fallback so noisy or muffled call segments retry instead of emitting loops
+/// or silence hallucinations.
+pub fn meeting_decode_params<'a, 'b>(n_threads: i32, language: Option<&'a str>) -> FullParams<'a, 'b> {
+    let mut params = configure_common_params(
+        FullParams::new(SamplingStrategy::BeamSearch {
+            beam_size: 2,
+            patience: -1.0,
+        }),
+        n_threads,
+        language,
+    );
+    params.set_temperature(0.0);
+    params.set_temperature_inc(0.2);
+    params.set_entropy_thold(2.4);
+    params.set_logprob_thold(-1.0);
+    params.set_no_speech_thold(0.55);
+    params
+}
 /// Abort `full` soon after `stop` is set. Wired directly: whisper-rs 0.16's
 /// set_abort_callback_safe hands its trampoline the wrong pointer type, so the
 /// closure reads garbage and aborts at once.
@@ -311,7 +343,7 @@ pub fn transcribe_segments_until(
     }
     let (_ctx, mut ws) = state.acquire_state(model_path)?;
 
-    let mut params = decode_params(n_threads(), language.or(Some("auto")));
+    let mut params = meeting_decode_params(n_threads(), language.or(Some("auto")));
     if let Some(p) = initial_prompt {
         params.set_initial_prompt(p);
     }
@@ -333,9 +365,8 @@ pub fn transcribe_segments_until(
                     .to_str_lossy()
                     .map_err(|e| format!("failed to read segment {i}: {e}"))?,
                 segment.no_speech_probability(),
-            )
-            .trim()
-            .to_string();
+            );
+            let text = drop_wrong_script_fragment(&text, language).trim().to_string();
             if text.is_empty() {
                 continue;
             }
@@ -361,8 +392,8 @@ mod tests {
 
     #[test]
     fn detects_effectively_silent_audio() {
-        assert!(is_effectively_silent(&[0.0, 0.001, -0.0049]));
-        assert!(!is_effectively_silent(&[0.0, 0.005, -0.0049]));
+        assert!(is_effectively_silent(&[0.0, 0.001, -0.0019]));
+        assert!(!is_effectively_silent(&[0.0, 0.002, -0.0019]));
     }
 
     #[test]

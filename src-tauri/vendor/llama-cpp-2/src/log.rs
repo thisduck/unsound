@@ -72,6 +72,7 @@ pub(super) enum Module {
     GGML,
     LlamaCpp,
     /// Multimodal
+    #[allow(dead_code)]
     Mtmd,
 }
 

@@ -33,6 +33,7 @@ test("the removed sherpa Parakeet id becomes the new v3", () => {
 
 test("the fallback is the most accurate downloaded multilingual Whisper", () => {
   assert.equal(fallbackWhisper([v3, tiny, turbo])?.id, "whisper-large-v3-turbo");
+  assert.equal(fallbackWhisper([v3, tiny, model("whisper-large-v3-turbo-q5")])?.id, "whisper-large-v3-turbo-q5");
   assert.equal(fallbackWhisper([v3, { ...turbo, downloaded: false }, tiny])?.id, "whisper-tiny");
   assert.equal(fallbackWhisper([v3, model("whisper-small-en")]), undefined);
 });

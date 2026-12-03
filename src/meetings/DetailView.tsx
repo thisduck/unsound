@@ -1,10 +1,20 @@
 import { useNotesSave } from "./useNotesSave";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ActionItem, api, clock, Meeting, MeetingWork, Segment, Task } from "../api";
+import { ActionItem, api, clock, Meeting, MeetingWork, ModelInfo, Segment, Task } from "../api";
+import { LANGUAGES } from "../languages";
 import { ActionRow } from "./ActionRow";
 import { ResearchPanel } from "./ResearchPanel";
 import { Markdown } from "../Markdown";
-import { elapsed, meetingMarkdown, speakerLabel } from "./format";
+import {
+  elapsed,
+  meetingExportFilename,
+  meetingJson,
+  meetingMarkdown,
+  meetingPlainText,
+  meetingSrt,
+  speakerLabel,
+  SUMMARY_TEMPLATES,
+} from "./format";
 import { meetingPeople, remoteCountHint, speakerSuggestions } from "./people";
 import { mergeTask, TaskCard } from "./TaskCard";
 import { usePlayer } from "./usePlayer";
@@ -20,10 +30,15 @@ interface Props {
   /// The summary being written right now (streamed), if any.
   liveSummary: string | null;
   summarizing: boolean;
-  onSummarize: () => void;
+  onSummarize: (template?: string) => void;
+  defaultTemplate?: string;
   llmId?: string;
   embId?: string;
   diarizeReady: boolean;
+  /// Local speech models available for re-transcription.
+  sttModels?: ModelInfo[];
+  defaultSttId?: string;
+  onWorkChanged?: () => void;
   /// Jump here once opened (from a search hit).
   focusMs?: number | null;
   /// Transcription still in progress for this meeting, if any.
@@ -67,6 +82,16 @@ export function DetailView(p: Props) {
   const [speakerSaving, setSpeakerSaving] = useState(false);
   const [rememberVoice, setRememberVoice] = useState(true);
   const [focusedSpeaker, setFocusedSpeaker] = useState<string | null>(null);
+  const [merging, setMerging] = useState(false);
+  const [mergeFrom, setMergeFrom] = useState("");
+  const [mergeInto, setMergeInto] = useState("");
+  const [retranscribing, setRetranscribing] = useState(false);
+  const [reModelId, setReModelId] = useState(() => p.defaultSttId ?? p.sttModels?.[0]?.id ?? "");
+  const [reLang, setReLang] = useState(() => m.lang ?? "");
+  const [reStarting, setReStarting] = useState(false);
+  const [polishing, setPolishing] = useState(false);
+  const [polishNotice, setPolishNotice] = useState<string | null>(null);
+  const [template, setTemplate] = useState(() => p.defaultTemplate ?? "");
   const [tab, setTab] = useState<"summary" | "transcript" | "notes">(p.focusMs != null ? "transcript" : "summary");
   const lineRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const { confirm, dialog } = useConfirm();
@@ -182,6 +207,59 @@ export function DetailView(p: Props) {
     }
   };
 
+  const mergeSpeakers = async () => {
+    if (!mergeFrom || !mergeInto || mergeFrom === mergeInto) return;
+    setSpeakerSaving(true);
+    setSpeakerError(null);
+    try {
+      p.onMeeting(await api.mergeMeetingSpeakers(m.id, mergeFrom, mergeInto));
+      setMerging(false);
+      setMergeFrom("");
+      setMergeInto("");
+    } catch (e) {
+      setSpeakerError(String(e));
+    } finally {
+      setSpeakerSaving(false);
+    }
+  };
+
+  const runRetranscribe = async () => {
+    const targetModel = reModelId || p.defaultSttId || p.sttModels?.[0]?.id;
+    if (!targetModel || reStarting) return;
+    setReStarting(true);
+    setSpeakerError(null);
+    try {
+      const updated = await api.retranscribeMeeting(m.id, targetModel, reLang || undefined, p.embId);
+      p.onMeeting(updated);
+      setRetranscribing(false);
+      p.onWorkChanged?.();
+    } catch (e) {
+      setSpeakerError(String(e));
+    } finally {
+      setReStarting(false);
+    }
+  };
+
+  const runPolish = async () => {
+    if (!p.llmId || polishing) return;
+    setPolishing(true);
+    setSpeakerError(null);
+    setPolishNotice(null);
+    try {
+      const res = await api.polishMeetingTranscript(m.id, p.llmId);
+      p.onMeeting(res.meeting);
+      setPolishNotice(
+        res.editedCount > 0
+          ? `Polished ${res.editedCount} transcript ${res.editedCount === 1 ? "line" : "lines"} (names, terms & punctuation).`
+          : "Transcript already looks clean — no edits needed.",
+      );
+    } catch (e) {
+      setSpeakerError(String(e));
+    } finally {
+      setPolishing(false);
+    }
+  };
+
   const speakers = Array.from(new Set(m.segments.map((s) => s.speaker))).sort();
   // One-click naming from the call's roster and the calendar.
   const suggestions = speakerSuggestions(m);
@@ -194,12 +272,41 @@ export function DetailView(p: Props) {
   const summaryText = p.liveSummary ?? m.summary;
   const visibleTasks = p.tasks.filter((t) => t.status !== "dismissed" || t.error);
   const canWrite = !!p.llmId && m.segments.length > 0 && !p.work;
-  const canRedetect = p.diarizeReady && !!m.hasAudio && m.segments.some((s) => s.source === "system");
+  const canRedetect = p.diarizeReady && !!m.hasAudio && m.segments.length > 0;
+  const canRetranscribe = !!m.hasAudio && !p.work && (p.sttModels?.length ?? 0) > 0;
+  const canPolish = !!p.llmId && m.segments.length > 0 && !p.work;
 
   const copyMarkdown = () => {
     navigator.clipboard.writeText(meetingMarkdown(m));
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
+  };
+  const exportFile = async (ext: "md" | "txt" | "srt" | "json") => {
+    try {
+      const { save } = await import("@tauri-apps/plugin-dialog");
+      const labels: Record<typeof ext, string> = {
+        md: "Markdown",
+        txt: "Plain text",
+        srt: "SubRip subtitles",
+        json: "JSON",
+      };
+      const path = await save({
+        defaultPath: meetingExportFilename(m, ext),
+        filters: [{ name: labels[ext], extensions: [ext] }],
+      });
+      if (!path) return;
+      const content =
+        ext === "md"
+          ? meetingMarkdown(m)
+          : ext === "txt"
+            ? meetingPlainText(m)
+            : ext === "srt"
+              ? meetingSrt(m)
+              : meetingJson(m);
+      await api.saveTextFile(path, content);
+    } catch (e) {
+      setSpeakerError(String(e));
+    }
   };
   const askDelete = () =>
     confirm({
@@ -250,7 +357,21 @@ export function DetailView(p: Props) {
         <div className="alert warn" role="status">
           <Icon name="info" />
           <span className="alert-body">The transcript, speakers or your notes changed since this summary was written.</span>
-          {canWrite && <div className="alert-actions"><button className="btn btn-secondary btn-sm" onClick={p.onSummarize}>Update summary</button></div>}
+          {canWrite && (
+            <div className="alert-actions">
+              <select
+                aria-label="Summary template"
+                className="select select-sm"
+                value={template}
+                onChange={(e) => setTemplate(e.target.value)}
+              >
+                {SUMMARY_TEMPLATES.map((t) => (
+                  <option key={t.id || "default"} value={t.id}>{t.label}</option>
+                ))}
+              </select>
+              <button className="btn btn-secondary btn-sm" onClick={() => p.onSummarize(template || undefined)}>Update summary</button>
+            </div>
+          )}
         </div>
       )}
       <section className="summary" aria-label="Summary">
@@ -263,7 +384,21 @@ export function DetailView(p: Props) {
             ) : p.llmId ? (
               <>
                 <p>No summary yet.</p>
-                {canWrite && <button className="btn btn-primary" onClick={p.onSummarize}>Write summary</button>}
+                {canWrite && (
+                  <div className="row-actions">
+                    <select
+                      aria-label="Summary template"
+                      className="select select-sm"
+                      value={template}
+                      onChange={(e) => setTemplate(e.target.value)}
+                    >
+                      {SUMMARY_TEMPLATES.map((t) => (
+                        <option key={t.id || "default"} value={t.id}>{t.label}</option>
+                      ))}
+                    </select>
+                    <button className="btn btn-primary" onClick={() => p.onSummarize(template || undefined)}>Write summary</button>
+                  </div>
+                )}
               </>
             ) : (
               <p>Writing a summary needs a summary model. Download one in Settings → Models.</p>
@@ -341,6 +476,42 @@ export function DetailView(p: Props) {
 
   const transcriptTab = (
     <>
+      {retranscribing && canRetranscribe && (
+        <div className="card card-pad speakers-card" role="region" aria-label="Re-transcribe meeting">
+          <div className="speakers-head">
+            <Icon name="refresh" />
+            <strong>Re-transcribe from saved audio</strong>
+            <span className="faint">Replaces the current transcript using another local model or language, then re-detects speakers.</span>
+          </div>
+          <div className="speaker-correction">
+            <select
+              aria-label="Speech model"
+              className="select select-sm"
+              value={reModelId || p.defaultSttId || p.sttModels?.[0]?.id || ""}
+              onChange={(e) => setReModelId(e.target.value)}
+            >
+              {(p.sttModels ?? []).map((sm) => (
+                <option key={sm.id} value={sm.id}>{sm.name}</option>
+              ))}
+            </select>
+            <select
+              aria-label="Spoken language"
+              className="select select-sm"
+              value={reLang}
+              onChange={(e) => setReLang(e.target.value)}
+            >
+              {LANGUAGES.map((l) => (
+                <option key={l.code || "auto"} value={l.code}>{l.name}</option>
+              ))}
+            </select>
+            <button className="btn btn-primary btn-sm" disabled={reStarting} onClick={() => void runRetranscribe()}>
+              {reStarting ? <><Spinner /> Starting…</> : "Re-transcribe"}
+            </button>
+            <button className="btn btn-quiet btn-sm" disabled={reStarting} onClick={() => setRetranscribing(false)}>Cancel</button>
+          </div>
+          {speakerError && <div className="alert danger" role="alert"><span className="alert-body">{speakerError}</span></div>}
+        </div>
+      )}
       {m.segments.length > 0 && (
         <div className="card card-pad speakers-card">
           <div className="speakers-head">
@@ -407,6 +578,25 @@ export function DetailView(p: Props) {
               Recognize named voices in future meetings
             </label>
             <span className="spacer" />
+            {speakers.length >= 2 && (
+              <button
+                className="btn btn-quiet btn-sm"
+                onClick={() => {
+                  setMerging((v) => !v);
+                  if (!merging) {
+                    setMergeFrom(speakers[speakers.length - 1] ?? "");
+                    setMergeInto(speakers[0] ?? "");
+                  }
+                }}
+              >
+                {merging ? "Cancel merge" : "Merge speakers…"}
+              </button>
+            )}
+            {canPolish && (
+              <button className="btn btn-quiet btn-sm" disabled={polishing} onClick={() => void runPolish()}>
+                {polishing ? <><Spinner /> Polishing…</> : "Polish transcript"}
+              </button>
+            )}
             {canRedetect && (
               <>
                 <select className="select select-sm" aria-label="Number of people" value={reCount} onChange={(e) => setReCount(e.target.value)}>
@@ -424,7 +614,33 @@ export function DetailView(p: Props) {
               </>
             )}
           </div>
+          {merging && speakers.length >= 2 && (
+            <div className="speaker-correction" role="group" aria-label="Merge speakers">
+              <span className="faint">Merge</span>
+              <select aria-label="Speaker to merge" className="select select-sm" value={mergeFrom} onChange={(e) => setMergeFrom(e.target.value)}>
+                {speakers.map((sp) => (
+                  <option key={sp} value={sp}>{speakerLabel(sp, m.speakerNames)}</option>
+                ))}
+              </select>
+              <span className="faint">into</span>
+              <select aria-label="Target speaker" className="select select-sm" value={mergeInto} onChange={(e) => setMergeInto(e.target.value)}>
+                {speakers.filter((sp) => sp !== mergeFrom).map((sp) => (
+                  <option key={sp} value={sp}>{speakerLabel(sp, m.speakerNames)}</option>
+                ))}
+              </select>
+              <button className="btn btn-secondary btn-sm" disabled={speakerSaving || !mergeFrom || !mergeInto || mergeFrom === mergeInto} onClick={() => void mergeSpeakers()}>
+                {speakerSaving ? "Merging…" : "Merge"}
+              </button>
+            </div>
+          )}
           {speakerError && <div className="alert danger" role="alert"><span className="alert-body">{speakerError}</span></div>}
+          {polishNotice && (
+            <div className="alert" role="status">
+              <Icon name="check" />
+              <span className="alert-body">{polishNotice}</span>
+              <div className="alert-actions"><button className="btn btn-quiet btn-sm" onClick={() => setPolishNotice(null)}>Dismiss</button></div>
+            </div>
+          )}
         </div>
       )}
       {fix && (
@@ -537,9 +753,15 @@ export function DetailView(p: Props) {
         <MoreMenu
           label="Meeting actions"
           items={[
-            ...(canWrite ? [{ label: summaryText ? "Rewrite summary" : "Write summary", icon: "refresh" as const, onSelect: p.onSummarize, disabled: p.summarizing }] : []),
+            ...(canWrite ? [{ label: summaryText ? "Rewrite summary" : "Write summary", icon: "refresh" as const, onSelect: () => p.onSummarize(template || undefined), disabled: p.summarizing }] : []),
             ...(summaryText && !p.summarizing ? [{ label: "Edit summary", icon: "pencil" as const, onSelect: () => { setTab("summary"); setEditingSummary(true); } }] : []),
+            ...(canPolish ? [{ label: polishing ? "Polishing transcript…" : "Polish transcript", icon: "sparkle" as const, onSelect: () => { setTab("transcript"); void runPolish(); }, disabled: polishing }] : []),
+            ...(canRetranscribe ? [{ label: "Re-transcribe…", icon: "refresh" as const, onSelect: () => { setTab("transcript"); setRetranscribing(true); } }] : []),
             ...(canRedetect ? [{ label: "Re-detect speakers…", icon: "users" as const, onSelect: () => setTab("transcript") }] : []),
+            { label: "Export Markdown (.md)…", icon: "download", separatorBefore: true, onSelect: () => void exportFile("md") },
+            { label: "Export Plain Text (.txt)…", icon: "download", onSelect: () => void exportFile("txt") },
+            ...(m.segments.length > 0 ? [{ label: "Export Subtitles (.srt)…", icon: "download" as const, onSelect: () => void exportFile("srt") }] : []),
+            { label: "Export JSON (.json)…", icon: "download", onSelect: () => void exportFile("json") },
             { label: "Delete meeting…", icon: "trash", danger: true, separatorBefore: true, onSelect: askDelete },
           ]}
         />
