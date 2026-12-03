@@ -115,7 +115,7 @@ export function UpdateCenter({ busy }: { busy: boolean }) {
         {blocker && state.phase === "ready" && <p role="status">{blocker}</p>}
         <div className="update-actions">
           {state.phase === "ready" || locked ? <button className="btn btn-primary" disabled={locked || !!blocker} onClick={() => { void controller.install(); }}>Update &amp; restart</button> :
-            hasUpdate ? <button className="btn btn-primary" disabled={inProgress} onClick={() => { void controller.download(); }}>{state.phase === "downloading" ? "Downloading…" : "Download update"}</button> :
+            hasUpdate ? <button className="btn btn-primary" disabled={inProgress} onClick={() => { void controller.update(); }}>{state.phase === "downloading" ? "Downloading…" : "Update & restart"}</button> :
             <button className="btn btn-primary" disabled={inProgress} onClick={() => { void controller.check(); }}>Check for updates</button>}
           <button className="btn btn-secondary" disabled={locked} onClick={close}>{hasUpdate ? "Later" : "Close"}</button>
         </div>

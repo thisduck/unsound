@@ -42,6 +42,19 @@ test("recording that starts during download blocks restart until work finishes",
   busy = false; await c.install(); assert.equal(installs(), 1);
 });
 
+test("one click downloads then restarts, but waits if work started during the download", async () => {
+  const { c, installs } = harness();
+  await c.check(); await c.update();
+  assert.equal(installs(), 1); assert.equal(c.state.phase, "installing");
+
+  const pending = deferred(); let busy = false;
+  const blocked = harness({ download: () => pending.promise, blocker: () => busy ? "Recording" : null });
+  await blocked.c.check(); const click = blocked.c.update(); busy = true;
+  pending.resolve(); await click;
+  assert.equal(blocked.installs(), 0); assert.equal(blocked.c.state.phase, "ready"); assert.equal(blocked.c.state.error, null);
+  busy = false; await blocked.c.install(); assert.equal(blocked.installs(), 1);
+});
+
 test("checking cannot discard a verified download and duplicate install clicks coalesce", async () => {
   const pending = deferred(); let calls = 0;
   const { c } = harness({ install: () => { calls++; return pending.promise; } });
