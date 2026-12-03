@@ -1073,7 +1073,9 @@ async fn diarize_meeting(
     tauri::async_runtime::spawn_blocking(move || {
         let emb = embedding_model_id
             .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| "diarize-embedding".into());
+            .unwrap_or_else(|| {
+                models::resolve_embedding_model(&app, &settings::load(&app).meetings.embedding_model)
+            });
         meeting::redetect_speakers(&app, &meeting_id, &emb, num_speakers)?;
         let db = app.state::<Db>();
         full_meeting(&app, &db, &meeting_id)

@@ -65,8 +65,7 @@ export function Onboarding({ models, onChanged, onDone }: Props) {
         </div>
       </div>
       <p className="ob-note">
-        Meeting notes also need speaker detection and voice activity detection. You can download those later from
-        the Meetings screen.
+        Includes speech, cleanup, voice activity, and speaker detection for both dictation and calls.
       </p>
       <div className="ob-actions">
         {ready && !downloading ? (

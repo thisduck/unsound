@@ -579,7 +579,7 @@ pub(crate) fn builtin_registry() -> Vec<ModelInfo> {
             139 * MB,
             "Neural frame-level speaker diarizer (up to 4 speakers) running on GPU via transcribe.cpp. Handles rapid back-and-forth turns.",
             "Language-independent",
-            false,
+            true,
         ),
         m(
             "diarize-segmentation",
@@ -587,17 +587,17 @@ pub(crate) fn builtin_registry() -> Vec<ModelInfo> {
             ModelKind::Diarize,
             "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx",
             6 * MB,
-            "Finds speech and speaker-change points in a meeting for offline neural diarization.",
+            "Finds speech and speaker-change points in a meeting for offline neural diarization (5+ speakers and fallback).",
             "Language-independent",
             true,
         ),
         m(
-            "diarize-embedding",
-            "Speaker embeddings (3D-Speaker CAM++)",
+            "diarize-embedding-eres2netv2",
+            "Speaker embeddings (3D-Speaker ERes2NetV2)",
             ModelKind::Diarize,
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
-            28 * MB,
-            "Tells voices apart to label Speaker 1, Speaker 2, … Good all-round default.",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx",
+            72 * MB,
+            "Most accurate voice embeddings; built for short utterances, so it over-splits less. Recommended default.",
             "Language-independent",
             true,
         ),
@@ -607,17 +607,17 @@ pub(crate) fn builtin_registry() -> Vec<ModelInfo> {
             ModelKind::Diarize,
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_small.onnx",
             40 * MB,
-            "Larger, English-tuned. Often separates similar voices better.",
+            "Lightweight, English-tuned. Often separates similar English voices better than CAM++.",
             "English",
             false,
         ),
         m(
-            "diarize-embedding-eres2netv2",
-            "Speaker embeddings (3D-Speaker ERes2NetV2)",
+            "diarize-embedding",
+            "Speaker embeddings (3D-Speaker CAM++)",
             ModelKind::Diarize,
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx",
-            72 * MB,
-            "Most accurate; built for short utterances, so it over-splits less.",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+            28 * MB,
+            "Smallest baseline for telling voices apart (Speaker 1, Speaker 2, …).",
             "Language-independent",
             false,
         ),
@@ -666,6 +666,38 @@ const FALLBACK_WHISPER: &[&str] = &[
     "whisper-base",
     "whisper-tiny",
 ];
+
+/// Recommended default speaker-embedding model.
+pub const DEFAULT_EMBEDDING_MODEL: &str = "diarize-embedding-eres2netv2";
+
+/// Preference order when resolving an unset (`""`) speaker-embedding model.
+/// Keeps existing CAM++/TitaNet installations working until ERes2NetV2 is downloaded.
+const EMBEDDING_PREFERENCE: &[&str] = &[
+    "diarize-embedding-eres2netv2",
+    "diarize-embedding-titanet",
+    "diarize-embedding",
+];
+
+fn resolve_embedding_with(configured: &str, is_installed: impl Fn(&str) -> bool) -> String {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    EMBEDDING_PREFERENCE
+        .iter()
+        .copied()
+        .find(|id| is_installed(id))
+        .unwrap_or(DEFAULT_EMBEDDING_MODEL)
+        .to_string()
+}
+
+/// Resolve a configured speaker-embedding model ID. Non-empty values are
+/// honored as-is; an empty string chooses `DEFAULT_EMBEDDING_MODEL` when
+/// installed, falling back to any other installed embedding model so existing
+/// users don't lose live speaker labels before downloading ERes2NetV2.
+pub fn resolve_embedding_model(app: &AppHandle, configured: &str) -> String {
+    resolve_embedding_with(configured, |id| downloaded_model_path(app, id).is_ok())
+}
 
 /// The downloaded Whisper model to use where the selected model cannot
 /// transcribe the spoken language, or cannot tell which language it is.
@@ -1072,6 +1104,44 @@ mod tests {
             .map(|m| m.id)
             .collect();
         assert_eq!(rec, ["parakeet-tdt-0.6b-v3"]);
+    }
+
+    #[test]
+    fn recommended_speaker_models_are_sortformer_pyannote_and_eres2netv2() {
+        let rec: Vec<_> = builtin_registry()
+            .into_iter()
+            .filter(|m| m.kind == ModelKind::Diarize && m.recommended)
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            rec,
+            [
+                "diarize-sortformer",
+                "diarize-segmentation",
+                "diarize-embedding-eres2netv2",
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_embedding_prefers_eres2netv2_with_installed_fallback() {
+        let resolve = |configured: &str, ids: &[&str]| {
+            resolve_embedding_with(configured, |id| ids.contains(&id))
+        };
+        assert_eq!(resolve("", &[]), "diarize-embedding-eres2netv2");
+        assert_eq!(resolve("", &["diarize-embedding"]), "diarize-embedding");
+        assert_eq!(
+            resolve("", &["diarize-embedding", "diarize-embedding-titanet"]),
+            "diarize-embedding-titanet"
+        );
+        assert_eq!(
+            resolve("", &["diarize-embedding", "diarize-embedding-eres2netv2"]),
+            "diarize-embedding-eres2netv2"
+        );
+        assert_eq!(
+            resolve("diarize-embedding", &["diarize-embedding-eres2netv2"]),
+            "diarize-embedding"
+        );
     }
 
     #[test]

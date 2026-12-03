@@ -114,7 +114,11 @@ export function Meetings({ stt, llm, language, models, onModelsChanged, onActiva
     sttModels.find((m) => m.id === meetPrefs.speechModel) ?? sttModels.find((m) => m.id === stt?.id) ?? sttModels[0];
   const meetLlm = llmModels.find((m) => m.id === meetPrefs.summaryModel) ?? llm ?? llmModels[0];
   summaryModelRef.current = meetLlm?.id;
-  const meetEmbId = (embModels.find((m) => m.id === meetPrefs.embeddingModel) ?? embModels.find((m) => m.id === "diarize-embedding") ?? embModels[0])?.id;
+  const meetEmbId = (
+    embModels.find((m) => m.id === meetPrefs.embeddingModel) ??
+    embModels.find((m) => m.id === "diarize-embedding-eres2netv2") ??
+    embModels[0]
+  )?.id;
   const meetLanguage = meetPrefs.language ?? language;
 
   // Setup gate: a speech model, the VAD model and a voice model.

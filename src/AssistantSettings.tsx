@@ -986,8 +986,12 @@ export function MeetingsSection({ models, onError }: { models: ModelInfo[]; onEr
   const stts = models.filter((m) => m.kind === "stt" && m.downloaded && !m.provider);
   const llms = models.filter((m) => m.kind === "llm" && m.downloaded);
   const embs = models.filter((m) => m.kind === "diarize" && m.id !== "diarize-segmentation" && m.id !== "diarize-sortformer" && m.downloaded);
-  // "" means the default speaker model (CAM++).
-  const embValue = s.embeddingModel || "diarize-embedding";
+  // "" means the default speaker model (ERes2NetV2, or best installed fallback).
+  const defaultEmb =
+    embs.find((m) => m.id === "diarize-embedding-eres2netv2")?.id ??
+    embs[0]?.id ??
+    "diarize-embedding-eres2netv2";
+  const embValue = s.embeddingModel || defaultEmb;
   const langValue = s.language === null ? "same" : s.language === "" ? "auto" : s.language;
   // Only when both are set here; "same as dictation" is noted on Dictations.
   const langNote =

@@ -161,14 +161,16 @@ fn start(app: &AppHandle, opts: StartOptions, vad_path: PathBuf) -> Result<(), S
     let mic_file = audio_store::mic_path(app, &opts.meeting_id)?;
     let sys_file = audio_store::system_path(app, &opts.meeting_id)?;
 
+    let emb_model = match opts.embedding_model.as_deref() {
+        Some(explicit) => explicit.to_string(),
+        None => models::resolve_embedding_model(app, &s.meetings.embedding_model),
+    };
     meeting_work::begin(
         &app.state::<Db>(),
         &opts.meeting_id,
         &opts.stt_model,
         opts.language.as_deref(),
-        opts.embedding_model
-            .as_deref()
-            .unwrap_or(&s.meetings.embedding_model),
+        &emb_model,
     )?;
     let mic_writer = WavWriter::create(&mic_file)?;
     let sys_writer = WavWriter::create(&sys_file)?;
@@ -1877,11 +1879,8 @@ pub fn redetect_speakers(
         return Ok(());
     }
     let spans: Vec<(i64, i64)> = target_segs.iter().map(|s| (s.start_ms, s.end_ms)).collect();
-    let emb_id = if emb_model.is_empty() {
-        "diarize-embedding"
-    } else {
-        emb_model
-    };
+    let emb_id_owned = models::resolve_embedding_model(app, emb_model);
+    let emb_id = emb_id_owned.as_str();
     let voiceprints: Vec<speakers::Voiceprint> = store::voiceprints(&db, emb_id)?
         .into_iter()
         .map(|v| speakers::Voiceprint {
@@ -2047,7 +2046,8 @@ pub fn remember_voice(
         None if speaker.starts_with("manual:") => {
             // Rebuild from the corrected utterances, never from the old mixed cluster.
             let m=store::get_meeting(&db,meeting_id)?.ok_or("meeting not found")?;
-            let model=meeting_work::embedding_model(&db,meeting_id).unwrap_or_else(|_|settings::load(app).meetings.embedding_model);
+            let raw_model=meeting_work::embedding_model(&db,meeting_id).unwrap_or_else(|_|settings::load(app).meetings.embedding_model);
+            let model=models::resolve_embedding_model(app,&raw_model);
             let mut embedder=speakers::Embedder::new(&models::downloaded_model_path(app,&model)?)?;
             let mut centroid=Vec::new(); let mut count=0; let mut speech=0;
             for s in m.segments.iter().filter(|s|s.speaker==speaker && s.end_ms-s.start_ms>=2000).take(15) {
@@ -2266,7 +2266,7 @@ fn queue_retranscribe_jobs(
     let emb = embedding_model
         .filter(|e| !e.is_empty())
         .or_else(|| meeting_work::embedding_model(&db, meeting_id).ok().filter(|e| !e.is_empty()))
-        .unwrap_or_else(|| settings::load(app).meetings.embedding_model);
+        .unwrap_or_else(|| models::resolve_embedding_model(app, &settings::load(app).meetings.embedding_model));
     let lang = language.filter(|l| !l.trim().is_empty());
 
     meeting_work::reset_for_retranscribe(&db, meeting_id, model_id, lang.as_deref(), &emb)?;
@@ -2386,7 +2386,7 @@ pub fn import_audio(
 
     let emb = embedding_model
         .filter(|e| !e.is_empty())
-        .unwrap_or_else(|| settings::load(app).meetings.embedding_model);
+        .unwrap_or_else(|| models::resolve_embedding_model(app, &settings::load(app).meetings.embedding_model));
     meeting_work::begin(&db, meeting_id, model_id, lang.as_deref(), &emb)?;
     let vad_path = models::downloaded_model_path(app, "vad-silero").ok();
     enqueue_wav_with_vad(&db, meeting_id, "system", "them", &sys_path, vad_path.as_ref())?;
