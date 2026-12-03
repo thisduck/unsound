@@ -662,6 +662,19 @@ async fn deliver_text(app: AppHandle, text: String) -> Result<String, String> {
     Ok(target)
 }
 
+/// Press Return after a double-pressed shortcut take was typed. Skipped when
+/// another app came to the front since, so Return never sends something else.
+#[tauri::command]
+async fn press_return(app: AppHandle, target: String) -> Result<(), String> {
+    let front = frontapp::frontmost_app().unwrap_or_default();
+    if front != target {
+        return Err(format!("Didn't press Return because {front} came to the front."));
+    }
+    tauri::async_runtime::spawn_blocking(move || deliver::press_return(&app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn add_correction(app: AppHandle, from: String, to: String) -> Result<(), String> {
     let (from, to) = (from.trim().to_string(), to.trim().to_string());
@@ -1692,6 +1705,7 @@ pub fn run() {
             cancel_shortcut_capture,
             set_overlay,
             deliver_text,
+            press_return,
             permission_status,
             request_accessibility,
             request_microphone,

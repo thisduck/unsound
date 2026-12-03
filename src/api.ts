@@ -421,6 +421,8 @@ export const api = {
   setStyles: (styles: Style[], defaultStyle: string) =>
     invoke<void>("set_styles", { styles, defaultStyle }),
   deliverText: (text: string) => invoke<string>("deliver_text", { text }),
+  /// Press Return in `target`, if it is still the front app.
+  pressReturn: (target: string) => invoke<void>("press_return", { target }),
   addCorrection: (from: string, to: string) => invoke<void>("add_correction", { from, to }),
   setDictionary: (entries: DictEntry[]) => invoke<void>("set_dictionary", { entries }),
   permissionStatus: () => invoke<PermissionStatus>("permission_status"),

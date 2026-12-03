@@ -32,6 +32,8 @@ const OLD_DEFAULT_PROMPT =
 const HISTORY_KEY = "unsound.history";
 const MIGRATED_KEY = "unsound.history.migrated";
 const HISTORY_CAP = 200;
+/// A second shortcut press this soon after one that stopped a take sends it.
+const DOUBLE_PRESS_MS = 400;
 
 function useLocalStorage(key: string, initial: string) {
   const [value, setValue] = useState(() => localStorage.getItem(key) ?? initial);
@@ -110,6 +112,11 @@ export default function App() {
   const hotkeyTakesRef = useRef(new Set<string>());
   const overlayStateRef = useRef("hidden");
   const overlayTailRef = useRef(Promise.resolve());
+  // The take the shortcut last stopped; `typedInto` is the app its text went
+  // to once typed (null if nothing was), for a second press that comes late.
+  const lastStopRef = useRef<{ id: string; at: number; typedInto?: string | null } | null>(null);
+  // Takes whose shortcut was pressed twice: press Return after typing them.
+  const sendTakesRef = useRef(new Set<string>());
 
   const changePhase = (p: Phase) => {
     workPhaseRef.current = p;
@@ -429,6 +436,7 @@ export default function App() {
       if (cancelled || !take.stt || res.durationSecs < 0.35) {
         if (keep) await api.discardRecording(take.id);
         hotkeyTakesRef.current.delete(take.id);
+        settleTyped(take.id, null);
         if (takeRef.current === take.id) {
           changePhase("idle");
           setStatus(cancelled ? "Cancelled" : res.durationSecs < 0.35
@@ -442,6 +450,7 @@ export default function App() {
     process: async (take) => {
       const current = () => takeRef.current === take.id;
       const model = take.stt!;
+      let typedInto: string | null = null;
       try {
         if (current()) {
           changePhase("transcribing");
@@ -471,6 +480,7 @@ export default function App() {
               }
               if (d.target) upsertTake({ app: d.target }, take.id, take.at);
               if (d.error) setError(d.error);
+              else typedInto = d.target;
               if (current()) setStatus(`Typed into ${d.target || "the front app"}`);
               return;
             }
@@ -487,6 +497,7 @@ export default function App() {
         }
         if (take.fromHotkey && text) {
           const target = await api.deliverText(refined ?? text);
+          typedInto = target;
           if (target) upsertTake({ app: target }, take.id, take.at);
           if (current()) setStatus(`Typed into ${target || "the front app"}`);
         } else if (current()) {
@@ -494,21 +505,24 @@ export default function App() {
         }
       } finally {
         hotkeyTakesRef.current.delete(take.id);
+        settleTyped(take.id, typedInto);
         if (current()) changePhase("idle");
       }
     },
     failed: (take, e) => {
       hotkeyTakesRef.current.delete(take.id);
+      settleTyped(take.id, null);
       setError(String(e));
       if (takeRef.current === take.id) changePhase("idle");
     },
   });
 
-  const startTake = (fromHotkey: boolean) => {
+  /// Start a take; returns its id, or null if one couldn't start now.
+  const startTake = (fromHotkey: boolean): string | null => {
     const queue = queueRef.current!;
-    if (queue.state().active) return;
+    if (queue.state().active) return null;
     // File imports and manual re-runs still own the editor until they finish.
-    if (!queue.state().pending && !queue.state().capturing && phaseRef.current !== "idle") return;
+    if (!queue.state().pending && !queue.state().capturing && phaseRef.current !== "idle") return null;
     const take: DictationTake = {
       id: crypto.randomUUID(), at: new Date().toISOString(), fromHotkey,
       stt, llm, language, prompt, style: styleIdRef.current, outLang: outLangRef.current,
@@ -524,6 +538,7 @@ export default function App() {
     changePhase("idle");
     setStatus(fromHotkey ? "Recording. Press the shortcut again to stop." : "Recording on this Mac");
     queue.start(take);
+    return take.id;
   };
 
   const stopTake = (cancelled = false) => {
@@ -538,15 +553,59 @@ export default function App() {
     else startTake(fromHotkey);
   };
 
+  const pressReturn = (target: string) => {
+    api.pressReturn(target).catch((e) => setError(String(e)));
+  };
+
+  // A take's text is typed (into `typedInto`) or failed to be (null).
+  function settleTyped(id: string, typedInto: string | null) {
+    if (sendTakesRef.current.delete(id)) {
+      if (typedInto !== null) pressReturn(typedInto);
+    } else if (lastStopRef.current?.id === id) {
+      lastStopRef.current.typedInto = typedInto;
+    }
+  }
+
+  const stopFromShortcut = (cancelled = false) => {
+    const active = queueRef.current!.state().active;
+    if (active && !cancelled) lastStopRef.current = { id: active.id, at: Date.now() };
+    stopTake(cancelled);
+  };
+
+  // Hands-free: pressing the shortcut again right after it stopped a take
+  // sends that take: Return is pressed once its text is typed. Returns
+  // whether it did so.
+  const sendIfDoublePress = () => {
+    const last = lastStopRef.current;
+    if (!last || Date.now() - last.at > DOUBLE_PRESS_MS) return false;
+    lastStopRef.current = null;
+    if (last.typedInto === undefined) sendTakesRef.current.add(last.id);
+    else if (last.typedInto !== null) pressReturn(last.typedInto);
+    return true;
+  };
+
   // Native listeners are registered once and route through current handlers.
   const hotkeyRef = useRef<() => void>(() => {});
-  hotkeyRef.current = () => toggleRecord(true);
+  hotkeyRef.current = () => {
+    if (queueRef.current!.state().active) stopFromShortcut();
+    else if (!sendIfDoublePress()) startTake(true);
+  };
   const dropRef = useRef<(path: string) => void>(() => {});
   dropRef.current = (path: string) => transcribeFromFile(path);
   const pttRef = useRef<(what: "down" | "up" | "cancel") => void>(() => {});
   pttRef.current = (what) => {
-    if (what === "down") startTake(true);
-    else stopTake(what === "cancel");
+    if (what === "down") {
+      // Push-to-talk: tap, then press and hold. That held take is sent when
+      // released (the tap alone is too short to transcribe).
+      const last = lastStopRef.current;
+      const send = !!last && Date.now() - last.at <= DOUBLE_PRESS_MS;
+      lastStopRef.current = null;
+      const id = startTake(true);
+      if (send && id) {
+        sendTakesRef.current.add(id);
+        setStatus("Recording. Let go to type it and press Return.");
+      }
+    } else stopFromShortcut(what === "cancel");
   };
 
   const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

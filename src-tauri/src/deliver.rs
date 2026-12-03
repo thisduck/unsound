@@ -21,6 +21,11 @@ fn with_trailing_space(text: &str) -> String {
     }
 }
 
+/// Press Return in the frontmost app (sends a dictated message).
+pub fn press_return(app: &AppHandle) -> Result<(), String> {
+    type_on_main(app, "\n".into())
+}
+
 fn type_on_main(app: &AppHandle, text: String) -> Result<(), String> {
     // Run on the main thread (matches macOS 26 input-API expectations and keeps
     // our thread-local CGEventSource alive across calls without Send unsafety).
