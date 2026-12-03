@@ -30,3 +30,7 @@ e2e/artifacts/
 
 # Python release-tool caches
 __pycache__/
+
+# Local temporary scratch/research files
+tmp/
+
