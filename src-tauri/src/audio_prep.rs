@@ -10,10 +10,11 @@
 
 /// Target RMS level for conditioned speech (~-20 dBFS).
 const TARGET_RMS: f32 = 0.10;
-/// Minimum active RMS before applying gain (keeps silence and room hiss flat).
-const NOISE_FLOOR_RMS: f32 = 0.0012;
-/// Minimum peak amplitude before applying gain.
-const NOISE_FLOOR_PEAK: f32 = 0.003;
+/// Minimum active RMS before applying gain (~-50.5 dBFS; keeps steady laptop
+/// room noise flat while still lifting quiet speech below -40 dBFS).
+const NOISE_FLOOR_RMS: f32 = 0.003;
+/// Minimum peak amplitude before applying gain (~-42 dBFS).
+const NOISE_FLOOR_PEAK: f32 = 0.008;
 /// Maximum boost factor (+18 dB).
 const MAX_GAIN: f32 = 8.0;
 /// Soft limiter knee start; samples above this smoothly compress below 0.98.
@@ -219,6 +220,34 @@ mod tests {
         let silence = vec![0.0002f32; 8_000];
         let out = condition_speech(&silence);
         assert!(out.iter().all(|s| s.abs() < 0.001));
+    }
+
+    #[test]
+    fn leaves_room_noise_unboosted_while_lifting_quiet_speech() {
+        // Realistic laptop room tone (~-55 dBFS, rms ~0.0018, peak ~0.0025).
+        let room_noise = sine(16_000, 0.0025);
+        let cond = condition_speech(&room_noise);
+        assert!(
+            rms(&cond) <= rms(&room_noise) * 1.1,
+            "room noise should not be amplified, got {:.5} from {:.5}",
+            rms(&cond),
+            rms(&room_noise)
+        );
+        let mut norm = StreamNormalizer::new();
+        for _ in 0..8 {
+            let chunk = norm.process(&room_noise[..4_000]);
+            assert!(
+                rms(&chunk) <= rms(&room_noise[..4_000]) * 1.1,
+                "StreamNormalizer should not amplify room noise"
+            );
+        }
+        // Quiet speech (~-44 dBFS, amp 0.009, rms ~0.0064) should still be lifted.
+        let quiet_speech = sine(16_000, 0.009);
+        let lifted = condition_speech(&quiet_speech);
+        assert!(
+            rms(&lifted) > rms(&quiet_speech) * 4.0,
+            "quiet speech at -44 dBFS should still be boosted"
+        );
     }
 
     #[test]

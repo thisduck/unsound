@@ -409,16 +409,17 @@ pub fn mask_private_audio(
     Ok(())
 }
 
-/// Fill gaps, including speech still inside VAD when the process died. Completed
-/// and deliberately excluded ranges are coverage too, so replay cannot duplicate
-/// transcript or expose a dictation/command tap. Called only after capture stops.
-pub fn recover_channel(
+/// Sample ranges in `[0, total)` not yet covered by any transcription job or
+/// (for the mic) private exclusion window.
+pub fn uncovered_ranges(
     db: &Db,
     id: &str,
     source: &str,
     total: i64,
-    audio: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<Vec<(i64, i64)>, String> {
+    if total <= 0 {
+        return Ok(Vec::new());
+    }
     let mut covered: Vec<(i64, i64)> = {
         let conn = db.0.lock().unwrap();
         let mut q = conn.prepare("SELECT start_sample,end_sample FROM transcription_jobs WHERE meeting_id=?1 AND source=?2")
@@ -443,11 +444,11 @@ pub fn recover_channel(
         ranges
     };
     covered.sort_unstable();
-    let speaker = if source == "mic" { "me" } else { "them" };
+    let mut gaps = Vec::new();
     let mut cursor = 0;
     for (start, end) in covered {
         if start > cursor {
-            enqueue_split(db, id, source, speaker, cursor, start.min(total), false, audio)?;
+            gaps.push((cursor, start.min(total)));
         }
         cursor = cursor.max(end).min(total);
         if cursor == total {
@@ -455,7 +456,24 @@ pub fn recover_channel(
         }
     }
     if cursor < total {
-        enqueue_split(db, id, source, speaker, cursor, total, false, audio)?;
+        gaps.push((cursor, total));
+    }
+    Ok(gaps)
+}
+
+/// Fill gaps, including speech still inside VAD when the process died. Completed
+/// and deliberately excluded ranges are coverage too, so replay cannot duplicate
+/// transcript or expose a dictation/command tap. Called only after capture stops.
+pub fn recover_channel(
+    db: &Db,
+    id: &str,
+    source: &str,
+    total: i64,
+    audio: Option<&Path>,
+) -> Result<(), String> {
+    let speaker = if source == "mic" { "me" } else { "them" };
+    for (start, end) in uncovered_ranges(db, id, source, total)? {
+        enqueue_split(db, id, source, speaker, start, end, false, audio)?;
     }
     saved(db, id, source, total)
 }
@@ -583,6 +601,22 @@ mod reliability_tests {
                 .segments
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn uncovered_ranges_skips_jobs_and_mic_exclusions_only() {
+        let (_dir, db) = fixture();
+        enqueue(&db, "m", "mic", "me", 16_000, 32_000, false).unwrap();
+        exclusion(&db, "m", 2_500, Some(3_500)).unwrap(); // 40_000..56_000
+        assert_eq!(
+            uncovered_ranges(&db, "m", "mic", 80_000).unwrap(),
+            vec![(0, 16_000), (32_000, 40_000), (56_000, 80_000)]
+        );
+        // Mic exclusions must not hide system audio.
+        assert_eq!(
+            uncovered_ranges(&db, "m", "system", 80_000).unwrap(),
+            vec![(0, 80_000)]
         );
     }
 

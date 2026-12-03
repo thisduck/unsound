@@ -65,10 +65,18 @@ struct Worker {
     join: JoinHandle<()>,
 }
 
+#[derive(Default, Clone, Copy, Debug)]
+struct CaptureOutcome {
+    /// True when live Silero VAD processed every saved sample of the channel
+    /// and flushed cleanly on stop — no uncovered speech remains on disk.
+    mic_vad_complete: bool,
+    sys_vad_complete: bool,
+}
+
 impl MeetingState {
     /// Reserve the recorder until capture has released the devices. The old
     /// transcriber may finish later, but must no longer change recording state.
-    fn release_capture(&self, expected_id: Option<&str>) -> Option<Handle> {
+    fn release_capture(&self, expected_id: Option<&str>) -> Option<(Handle, CaptureOutcome)> {
         let mut active = self.active.lock().unwrap();
         // A delayed click on an old indicator cannot stop the next meeting.
         if expected_id.is_some_and(|id| active.as_ref().is_none_or(|h| h.meeting_id != id)) {
@@ -76,11 +84,13 @@ impl MeetingState {
         }
         let mut handle = active.take()?;
         handle.stop.store(true, Ordering::Relaxed);
-        if let Some(capture) = handle.capture.take() {
-            let _ = capture.join();
-        }
+        let outcome = handle
+            .capture
+            .take()
+            .and_then(|capture| capture.join().ok())
+            .unwrap_or_default();
         *self.recording.lock().unwrap() = false;
-        Some(handle)
+        Some((handle, outcome))
     }
 }
 
@@ -88,7 +98,7 @@ struct Handle {
     meeting_id: String,
     started: Instant,
     stop: Arc<AtomicBool>,
-    capture: Option<JoinHandle<()>>,
+    capture: Option<JoinHandle<CaptureOutcome>>,
     rx: Option<mpsc::Receiver<Job>>,
     /// Outstanding jobs in the queue (throttles partials; "is it idle?").
     depth: Arc<AtomicI64>,
@@ -279,7 +289,7 @@ pub fn stop(app: &AppHandle) -> Result<Option<String>, String> {
 pub fn stop_if_current(app: &AppHandle, expected_id: Option<&str>) -> Result<Option<String>, String> {
     let started=Instant::now();
     let st = app.state::<AppState>();
-    let Some(h) = st.meeting.release_capture(expected_id) else {
+    let Some((h, outcome)) = st.meeting.release_capture(expected_id) else {
         return Ok(None);
     };
     crate::meeting_indicator::refresh(app);
@@ -288,7 +298,7 @@ pub fn stop_if_current(app: &AppHandle, expected_id: Option<&str>) -> Result<Opt
     drop(h);
     let db = app.state::<Db>();
     if let Err(e) = store::set_meeting_ended(&db, &id, &crate::util::now_iso())
-        .and_then(|_| recover_audio(app, &id))
+        .and_then(|_| recover_audio_with_vad(app, &id, outcome))
     {
         fail(
             app,
@@ -333,17 +343,54 @@ fn fail(app: &AppHandle, id: &str, error: &str) {
 }
 
 fn recover_audio(app: &AppHandle, id: &str) -> Result<(), String> {
+    recover_audio_with_vad(app, id, CaptureOutcome::default())
+}
+
+fn recover_audio_with_vad(
+    app: &AppHandle,
+    id: &str,
+    outcome: CaptureOutcome,
+) -> Result<(), String> {
+    let db = app.state::<Db>();
+    let is_fixture = {
+        #[cfg(feature = "automation")]
+        {
+            store::get_meeting(&db, id)?
+                .is_some_and(|m| crate::meeting_fixture::for_model(app, &m.stt_model).is_some())
+        }
+        #[cfg(not(feature = "automation"))]
+        {
+            false
+        }
+    };
+    let vad_path = if is_fixture {
+        None
+    } else {
+        models::downloaded_model_path(app, "vad-silero").ok()
+    };
     let mut total = 0;
-    for (source, path) in [
-        ("mic", audio_store::mic_path(app, id)?),
-        ("system", audio_store::system_path(app, id)?),
+    for (source, speaker, path, vad_complete) in [
+        ("mic", "me", audio_store::mic_path(app, id)?, outcome.mic_vad_complete),
+        ("system", "them", audio_store::system_path(app, id)?, outcome.sys_vad_complete),
     ] {
         audio_store::repair(&path)?;
         let samples = audio_store::sample_count(&path)?;
         total = total.max(samples);
-        meeting_work::recover_channel(&app.state::<Db>(), id, source, samples, Some(&path))?;
+        if vad_complete {
+            // Live Silero VAD already scanned and flushed every saved sample of
+            // this channel; do not force-enqueue VAD-rejected silence gaps.
+            meeting_work::saved(&db, id, source, samples)?;
+        } else if samples > 0 {
+            if let Some(vp) = vad_path.as_ref() {
+                recover_channel_with_vad(&db, id, source, speaker, samples, &path, vp)?;
+            } else {
+                meeting_work::recover_channel(&db, id, source, samples, Some(&path))?;
+            }
+        } else {
+            meeting_work::saved(&db, id, source, samples)?;
+        }
     }
-    if let Some(m) = store::get_meeting(&app.state::<Db>(), id)? {
+    if let Some(m) = store::get_meeting(&db, id)? {
         if let Some(start) = crate::util::unix_ms_from_iso(&m.started_at) {
             let saved_end = start + total / 16;
             let old_end = m
@@ -353,7 +400,7 @@ fn recover_audio(app: &AppHandle, id: &str) -> Result<(), String> {
                 .unwrap_or(start);
             if saved_end > old_end {
                 store::set_meeting_ended(
-                    &app.state::<Db>(),
+                    &db,
                     id,
                     &crate::util::iso_from_unix_ms(saved_end),
                 )?;
@@ -773,7 +820,7 @@ fn run_capture(
     #[allow(unused_mut)] mut sys_ok: bool,
     sys_offset: u64,
     #[cfg(feature = "automation")] fixture: Option<Arc<crate::meeting_fixture::Fixture>>,
-) {
+) -> CaptureOutcome {
     let st = app.state::<AppState>();
     let mut storage_failed = false;
     let mut mic = Channel {
@@ -797,6 +844,9 @@ fn run_capture(
         speaker: "them",
         source: "system",
     };
+    let mic_vad_complete = mic.vad.is_some();
+    #[allow(unused_mut)]
+    let mut sys_vad_complete = sys_ok && sys.vad.is_some();
     if mic.vad.is_none() || (sys_ok && sys.vad.is_none()) {
         let warning = "Live speech detection is unavailable. Audio is still being saved and will be transcribed after recording stops.";
         let _ = meeting_work::warning(&app.state::<Db>(), &meeting_id, warning);
@@ -985,6 +1035,9 @@ fn run_capture(
             // restart it and carry on at the current point of the meeting.
             if let Some(err) = crate::syscapture::take_stop_error(&st.sys) {
                 if !stopping {
+                    // The previous VAD instance was replaced/stopped before flushing;
+                    // let stop-time VAD recovery scan any unflushed tail.
+                    sys_vad_complete = false;
                     let _ = crate::syscapture::stop(&st.sys);
                     match crate::syscapture::start(&st.sys) {
                         Ok(()) => {
@@ -1045,6 +1098,10 @@ fn run_capture(
         }
     }
     // `tx` drops here; the handle's clone goes in `stop`, ending transcription.
+    CaptureOutcome {
+        mic_vad_complete: mic_vad_complete && !storage_failed,
+        sys_vad_complete: sys_vad_complete && !storage_failed,
+    }
 }
 
 /// Feed a channel's new audio to its VAD, push any finished segments, and —
@@ -2092,9 +2149,121 @@ pub fn remember_voice(
     Ok(true)
 }
 
+/// Minimum uncovered gap worth feeding through Silero VAD (250 ms — matches
+/// `min_speech_duration` so tiny slivers between padded live VAD turns are skipped).
+const MIN_RECOVERY_GAP_SAMPLES: i64 = 4_000;
+
+/// Run Silero VAD over `[gap_start, gap_end)` of `wav_path` in bounded 30-second
+/// slices, enqueueing only detected speech segments (padded and clamped to the gap).
+/// Returns `Ok(None)` if Silero VAD could not be initialized.
+fn enqueue_wav_range_with_vad(
+    db: &Db,
+    meeting_id: &str,
+    source: &str,
+    speaker: &str,
+    wav_path: &std::path::Path,
+    gap_start: i64,
+    gap_end: i64,
+    vad_path: &PathBuf,
+    min_silence_duration: f32,
+) -> Result<Option<usize>, String> {
+    if gap_end - gap_start < MIN_RECOVERY_GAP_SAMPLES {
+        return Ok(Some(0));
+    }
+    let Some(mut vad) = make_vad_with_silence(vad_path, min_silence_duration) else {
+        return Ok(None);
+    };
+    let mut norm = crate::audio_prep::StreamNormalizer::new();
+    let mut last_end = gap_start;
+    let mut enqueued = 0usize;
+    const SLICE_SAMPLES: i64 = meeting_work::MAX_SAMPLES;
+    const FEED_CHUNK_SAMPLES: usize = (RATE / 4) as usize; // 250 ms, matching live capture
+    let mut cur = gap_start;
+    while cur < gap_end {
+        let next = (cur + SLICE_SAMPLES).min(gap_end);
+        let slice = audio_store::read_samples(wav_path, cur, next)?;
+        for chunk in slice.chunks(FEED_CHUNK_SAMPLES) {
+            vad.accept_waveform(norm.process(chunk));
+            while !vad.is_empty() {
+                let seg = vad.front();
+                vad.pop();
+                let raw_start = gap_start + seg.start as i64;
+                let raw_end = raw_start + seg.samples.len() as i64;
+                let start = (raw_start - VAD_PRE_PAD_SAMPLES)
+                    .max(gap_start)
+                    .max(last_end);
+                let end = (raw_end + VAD_POST_PAD_SAMPLES).min(gap_end).max(start);
+                if end > start {
+                    last_end = end;
+                    meeting_work::enqueue(db, meeting_id, source, speaker, start, end, false)?;
+                    enqueued += 1;
+                }
+            }
+        }
+        cur = next;
+    }
+    vad.flush();
+    while !vad.is_empty() {
+        let seg = vad.front();
+        vad.pop();
+        let raw_start = gap_start + seg.start as i64;
+        let raw_end = raw_start + seg.samples.len() as i64;
+        let start = (raw_start - VAD_PRE_PAD_SAMPLES)
+            .max(gap_start)
+            .max(last_end);
+        let end = (raw_end + VAD_POST_PAD_SAMPLES).min(gap_end).max(start);
+        if end > start {
+            last_end = end;
+            meeting_work::enqueue(db, meeting_id, source, speaker, start, end, false)?;
+            enqueued += 1;
+        }
+    }
+    Ok(Some(enqueued))
+}
+
+/// Recover uncovered sample ranges of one channel after a crash, retry, or
+/// VAD-less capture. Uses Silero VAD so silence gaps (or a completely silent mic
+/// track) never get force-enqueued as transcription jobs; falls back to raw
+/// quiet-cut windowing only if Silero VAD cannot be loaded.
+fn recover_channel_with_vad(
+    db: &Db,
+    meeting_id: &str,
+    source: &str,
+    speaker: &str,
+    total: i64,
+    wav_path: &std::path::Path,
+    vad_path: &PathBuf,
+) -> Result<usize, String> {
+    let gaps = meeting_work::uncovered_ranges(db, meeting_id, source, total)?;
+    let mut enqueued = 0usize;
+    for (gap_start, gap_end) in gaps {
+        match enqueue_wav_range_with_vad(
+            db,
+            meeting_id,
+            source,
+            speaker,
+            wav_path,
+            gap_start,
+            gap_end,
+            vad_path,
+            0.5,
+        )? {
+            Some(n) => enqueued += n,
+            None => {
+                // Silero VAD failed to initialize — preserve recovery guarantee.
+                meeting_work::recover_channel(db, meeting_id, source, total, Some(wav_path))?;
+                return Ok(enqueued.max(1));
+            }
+        }
+    }
+    meeting_work::saved(db, meeting_id, source, total)?;
+    Ok(enqueued)
+}
+
 /// Segment a saved 16 kHz mono WAV file using Silero VAD + speech conditioning
 /// and 300ms/400ms padding, enqueueing durable `transcription_jobs`. Falls back
-/// to quiet-cut windowing when Silero VAD is unavailable or detects nothing.
+/// to quiet-cut windowing only when Silero VAD is unavailable — a clean VAD pass
+/// that detects zero speech (e.g. an unused mic channel) stays empty.
 fn enqueue_wav_with_vad(
     db: &Db,
     meeting_id: &str,
@@ -2108,55 +2277,32 @@ fn enqueue_wav_with_vad(
         return Ok(0);
     }
     meeting_work::saved(db, meeting_id, source, total)?;
-    let mut enqueued = 0usize;
 
-    if let Some(mut vad) = vad_path.and_then(|p| make_vad_with_silence(p, 1.0)) {
-        let mut norm = crate::audio_prep::StreamNormalizer::new();
-        let mut last_end: i64 = 0;
-        let total_ms = (total * 1000 / RATE).max(1);
-        // Stream through the WAV in 30-second slices so hour-long files never sit in RAM.
-        const SLICE_MS: i64 = 30_000;
-        let mut cur_ms = 0;
-        while cur_ms < total_ms {
-            let next_ms = (cur_ms + SLICE_MS).min(total_ms);
-            let slice = audio_store::read_range(wav_path, cur_ms, next_ms)?;
-            if !slice.is_empty() {
-                vad.accept_waveform(norm.process(&slice));
-            }
-            while !vad.is_empty() {
-                let seg = vad.front();
-                vad.pop();
-                let raw_start = seg.start as i64;
-                let raw_end = raw_start + seg.samples.len() as i64;
-                let start = (raw_start - VAD_PRE_PAD_SAMPLES).max(0).max(last_end);
-                let end = (raw_end + VAD_POST_PAD_SAMPLES).min(total).max(start);
-                if end > start {
-                    last_end = end;
-                    meeting_work::enqueue(db, meeting_id, source, speaker, start, end, false)?;
-                    enqueued += 1;
-                }
-            }
-            cur_ms = next_ms;
-        }
-        vad.flush();
-        while !vad.is_empty() {
-            let seg = vad.front();
-            vad.pop();
-            let raw_start = seg.start as i64;
-            let raw_end = raw_start + seg.samples.len() as i64;
-            let start = (raw_start - VAD_PRE_PAD_SAMPLES).max(0).max(last_end);
-            let end = (raw_end + VAD_POST_PAD_SAMPLES).min(total).max(start);
-            if end > start {
-                last_end = end;
-                meeting_work::enqueue(db, meeting_id, source, speaker, start, end, false)?;
-                enqueued += 1;
-            }
-        }
-    }
-
-    if enqueued == 0 {
+    let Some(vp) = vad_path else {
         meeting_work::recover_channel(db, meeting_id, source, total, Some(wav_path))?;
-        enqueued = 1;
+        return Ok(1);
+    };
+
+    let gaps = meeting_work::uncovered_ranges(db, meeting_id, source, total)?;
+    let mut enqueued = 0usize;
+    for (gap_start, gap_end) in gaps {
+        match enqueue_wav_range_with_vad(
+            db,
+            meeting_id,
+            source,
+            speaker,
+            wav_path,
+            gap_start,
+            gap_end,
+            vp,
+            1.0,
+        )? {
+            Some(n) => enqueued += n,
+            None => {
+                meeting_work::recover_channel(db, meeting_id, source, total, Some(wav_path))?;
+                return Ok(enqueued.max(1));
+            }
+        }
     }
     Ok(enqueued)
 }
@@ -2479,6 +2625,7 @@ mod reliability_tests {
         let (inference_done, wait_inference) = mpsc::channel();
         old.capture = Some(std::thread::spawn(move || {
             wait_capture.recv_timeout(Duration::from_secs(5)).unwrap();
+            CaptureOutcome::default()
         }));
         let inference = std::thread::spawn(move || {
             wait_inference.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2488,7 +2635,7 @@ mod reliability_tests {
         let (released, wait_released) = mpsc::channel();
         let stopping = state.clone();
         let finalizer = std::thread::spawn(move || {
-            let old = stopping.release_capture(None).unwrap();
+            let (old, _) = stopping.release_capture(None).unwrap();
             released.send(()).unwrap();
             inference.join().unwrap();
             // Mirrors stop: after release, only the old meeting's metadata
@@ -2529,7 +2676,7 @@ mod reliability_tests {
         assert!(state.release_capture(Some("old")).is_none());
         assert!(*state.recording.lock().unwrap());
         assert_eq!(state.active.lock().unwrap().as_ref().unwrap().meeting_id, "new");
-        assert_eq!(state.release_capture(Some("new")).unwrap().meeting_id, "new");
+        assert_eq!(state.release_capture(Some("new")).unwrap().0.meeting_id, "new");
         assert!(!*state.recording.lock().unwrap());
         assert!(state.release_capture(Some("new")).is_none());
     }
@@ -2605,5 +2752,64 @@ mod reliability_tests {
             &cloud,
             Some("en")
         ));
+    }
+
+    #[test]
+    fn release_capture_propagates_clean_vad_completion() {
+        let state = MeetingState::default();
+        let mut h = handle("m1");
+        h.capture = Some(std::thread::spawn(|| CaptureOutcome {
+            mic_vad_complete: true,
+            sys_vad_complete: true,
+        }));
+        *state.active.lock().unwrap() = Some(h);
+        *state.recording.lock().unwrap() = true;
+        let (released, outcome) = state.release_capture(Some("m1")).unwrap();
+        assert_eq!(released.meeting_id, "m1");
+        assert!(outcome.mic_vad_complete);
+        assert!(outcome.sys_vad_complete);
+    }
+
+    #[test]
+    fn enqueue_wav_with_vad_falls_back_only_when_vad_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = store::open_path(&dir.path().join("db")).unwrap();
+        store::create_meeting(
+            &db,
+            &serde_json::from_value(serde_json::json!({"id":"m","startedAt":"2026-01-01T00:00:00Z"})).unwrap(),
+        )
+        .unwrap();
+        meeting_work::begin(&db, "m", "test-model", None, "").unwrap();
+        let wav = dir.path().join("mic.wav");
+        let mut writer = WavWriter::create(&wav).unwrap();
+        // 4 seconds of quiet room tone (~-56 dBFS)
+        let noise: Vec<f32> = (0..64_000)
+            .map(|i| 0.002 * ((i as f32) * 0.13).sin())
+            .collect();
+        writer.append(&noise).unwrap();
+        writer.finish().unwrap();
+
+        // Without a VAD model, fallback must still queue the audio.
+        let n = enqueue_wav_with_vad(&db, "m", "mic", "me", &wav, None).unwrap();
+        assert!(n >= 1);
+        assert!(meeting_work::next(&db, "m").unwrap().is_some());
+
+        // When Silero VAD is present on the machine, a silent/room-noise mic
+        // file must enqueue zero jobs instead of falling back to recover_channel.
+        if let Some(home) = std::env::var_os("HOME") {
+            let vad = PathBuf::from(home)
+                .join("Library/Application Support/com.unsound.app/models/silero_vad.onnx");
+            if vad.exists() {
+                meeting_work::reset_for_retranscribe(&db, "m", "test-model", None, "").unwrap();
+                let n = enqueue_wav_with_vad(&db, "m", "mic", "me", &wav, Some(&vad)).unwrap();
+                assert_eq!(n, 0, "silent room-noise WAV must not enqueue phantom mic jobs");
+                assert!(meeting_work::next(&db, "m").unwrap().is_none());
+
+                // Same guarantee for crash/retry VAD recovery.
+                let n = recover_channel_with_vad(&db, "m", "mic", "me", 64_000, &wav, &vad).unwrap();
+                assert_eq!(n, 0);
+                assert!(meeting_work::next(&db, "m").unwrap().is_none());
+            }
+        }
     }
 }
