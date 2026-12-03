@@ -15,6 +15,8 @@ pub mod echo;
 mod dictation;
 mod frontapp;
 mod glossary;
+#[cfg(target_os = "macos")]
+mod globe;
 mod hotkeys;
 mod llm;
 mod meeting;
@@ -1471,6 +1473,8 @@ fn apply_shortcuts(app: &AppHandle, s: &Settings) -> Result<(), String> {
     *app.state::<AppState>().shortcut_modes.lock().unwrap() = modes;
 
     hotkeys::set_bindings(&fn_bindings)?;
+    #[cfg(target_os = "macos")]
+    globe::sync(app, !fn_bindings.is_empty());
     if !fn_bindings.is_empty() && !hotkeys::ensure_listener(app) {
         return Err(
             "shortcuts using the fn key need the Accessibility permission (settings → permissions), then try again"
@@ -1797,6 +1801,8 @@ pub fn run() {
             // Release cached whisper/parakeet/llama models before process exit;
             // ggml's Metal teardown asserts if their buffers are still alive.
             if let tauri::RunEvent::Exit = event {
+                #[cfg(target_os = "macos")]
+                globe::sync(app, false);
                 let state = app.state::<AppState>();
                 state.stt.clear();
                 state.parakeet.clear();
