@@ -12,7 +12,7 @@
 //!    the last pause is left to transcribe (see `Stretches`).
 //! Cleanup still happens once at stop.
 
-use crate::{asr, audio, stt, AppState};
+use crate::{asr, audio, llm, settings, stt, AppState};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,18 +34,106 @@ const DETECT_RETRY_MS: u64 = 1000;
 /// A 30 ms frame counts as voiced above this RMS (mic noise sits well below).
 const VOICED_FRAME: usize = 480;
 const VOICED_RMS: f32 = 0.01;
-const TICK_MS: u64 = 100;
+const TICK_MS: u64 = 40;
 /// A stretch ends in a pause this long, cut in its middle, so both stretches
 /// keep some silence at the edge. About a sentence break; pauses inside a
 /// sentence run near 200 ms.
 const PAUSE_MS: usize = 300;
-/// A stretch holds at least this much audio: a short one costs a whole
-/// engine pass (Whisper pads to 30 s) and loses context across the cut.
+/// A stretch holds at least this much audio for Whisper (which pads short
+/// clips) and shorter for Parakeet (whose cost scales linearly with audio).
 const MIN_STRETCH_SECS: f32 = 3.0;
+const MIN_STRETCH_SECS_LINEAR: f32 = 1.8;
 /// How often to look for a new pause.
-const CUT_POLL_MS: u64 = 300;
+const CUT_POLL_MS: u64 = 100;
 /// The longest the final pass waits for a stretch still being transcribed.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest the final cleanup pass waits for a cancelled background pre-clean to
+/// finish unwinding its current decode step and release its partial draft.
+const PRECLEAN_SETTLE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Local cleanup configuration captured at take start so landed stretches can
+/// be pre-cleaned while the user is still speaking.
+#[derive(Clone)]
+pub struct PrecleanConfig {
+    pub config_key: String,
+    pub model: llm::Model,
+    pub system_prompt: String,
+    pub style: Option<settings::Style>,
+    pub target_lang: Option<String>,
+    pub transliterate: bool,
+}
+
+/// Cleaned text produced from stretches while recording. If `complete` and
+/// `raw` matches the final transcript, cleanup is already done; otherwise
+/// `cleaned` accelerates the full-take cleanup as a lossless speculative draft.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Precleaned {
+    pub config_key: String,
+    pub raw: String,
+    pub cleaned: String,
+    pub complete: bool,
+}
+
+#[derive(Default)]
+struct PrecleanInner {
+    result: Option<Precleaned>,
+    busy: bool,
+}
+
+#[derive(Default)]
+pub struct PrecleanSlot {
+    state: Mutex<PrecleanInner>,
+    done: Condvar,
+}
+
+impl PrecleanSlot {
+    fn begin(&self) -> Option<Option<String>> {
+        let mut s = self.state.lock().unwrap();
+        if s.busy {
+            return None;
+        }
+        s.busy = true;
+        Some(s.result.as_ref().map(|r| r.cleaned.clone()))
+    }
+
+    fn land(&self, config_key: String, raw: String, cleaned: String, complete: bool) {
+        let mut s = self.state.lock().unwrap();
+        if !cleaned.is_empty() {
+            s.result = Some(Precleaned { config_key, raw, cleaned, complete });
+        }
+        s.busy = false;
+        self.done.notify_all();
+    }
+
+    fn cancel_or_fail(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.busy = false;
+        self.done.notify_all();
+    }
+
+    pub fn settle(&self) -> Option<Precleaned> {
+        let s = self.state.lock().unwrap();
+        let (s, _) = self
+            .done
+            .wait_timeout_while(s, PRECLEAN_SETTLE_TIMEOUT, |s| s.busy)
+            .unwrap();
+        s.result.clone()
+    }
+}
+
+#[derive(Default)]
+pub struct PendingPrecleans(Mutex<HashMap<String, Arc<PrecleanSlot>>>);
+
+impl PendingPrecleans {
+    pub fn insert(&self, id: String, slot: Arc<PrecleanSlot>) {
+        self.0.lock().unwrap().insert(id, slot);
+    }
+
+    pub fn take(&self, id: &str) -> Option<Arc<PrecleanSlot>> {
+        self.0.lock().unwrap().remove(id)
+    }
+}
 
 /// Completed takes own their audio and detected language until their turn in
 /// the processing queue. A later recording must never replace either one.
@@ -142,11 +230,11 @@ impl Stretches {
 }
 
 /// Where the stretch starting at `from` ends: in the middle of the first pause
-/// of `PAUSE_MS` after at least `MIN_STRETCH_SECS` of audio holding speech.
-fn next_cut(samples: &[f32], from: usize) -> Option<usize> {
+/// of `PAUSE_MS` after at least `min_secs` of audio holding speech.
+fn next_cut_min(samples: &[f32], from: usize, min_secs: f32) -> Option<usize> {
     let rate = audio::WHISPER_SAMPLE_RATE as usize;
     let pause_frames = PAUSE_MS * rate / 1000 / VOICED_FRAME;
-    let min_len = (MIN_STRETCH_SECS * rate as f32) as usize;
+    let min_len = (min_secs * rate as f32) as usize;
     let mut quiet = 0;
     let mut voiced = false;
     for (i, frame) in samples.get(from..)?.chunks_exact(VOICED_FRAME).enumerate() {
@@ -164,6 +252,11 @@ fn next_cut(samples: &[f32], from: usize) -> Option<usize> {
     None
 }
 
+#[cfg(test)]
+fn next_cut(samples: &[f32], from: usize) -> Option<usize> {
+    next_cut_min(samples, from, MIN_STRETCH_SECS)
+}
+
 #[derive(Default)]
 pub struct LiveState {
     active: Mutex<Option<Handle>>,
@@ -174,6 +267,7 @@ struct Handle {
     /// Owned by this take, including after its worker has been stopped.
     detected: Arc<Mutex<Option<String>>>,
     stretches: Option<Arc<Stretches>>,
+    preclean: Option<Arc<PrecleanSlot>>,
 }
 
 /// What a take's background work hands over when the take ends.
@@ -181,6 +275,7 @@ struct Handle {
 pub struct Finished {
     pub language: Option<String>,
     pub stretches: Option<Arc<Stretches>>,
+    pub preclean: Option<Arc<PrecleanSlot>>,
 }
 
 impl LiveState {
@@ -196,7 +291,7 @@ impl LiveState {
         if let Some(s) = &handle.stretches {
             s.close();
         }
-        Finished { language, stretches: handle.stretches }
+        Finished { language, stretches: handle.stretches, preclean: handle.preclean }
     }
 }
 
@@ -206,6 +301,7 @@ pub fn start(
     model_id: String,
     language: Option<String>,
     initial_prompt: Option<String>,
+    preclean_cfg: Option<PrecleanConfig>,
 ) -> Result<(), String> {
     // A fresh take: retire the previous preview without waiting on inference.
     stop(app);
@@ -234,6 +330,11 @@ pub fn start(
     // so stretches heard from the raw tap would not match it.
     let stretches = st.audio.dictation_tap.lock().unwrap().is_none().then(|| Arc::new(Stretches::default()));
     let stretches_thread = stretches.clone();
+    // Only pre-clean locally (never spend cloud API calls on in-flight audio),
+    // and only when stretches are enabled.
+    let preclean_cfg = preclean_cfg.filter(|c| stretches.is_some() && matches!(c.model, llm::Model::Local(_)));
+    let preclean = preclean_cfg.as_ref().map(|_| Arc::new(PrecleanSlot::default()));
+    let preclean_thread = preclean.clone();
     let app_thread = app.clone();
     std::thread::spawn(move || {
         run_live(
@@ -246,12 +347,15 @@ pub fn start(
             stop_thread,
             detected_thread,
             stretches_thread,
+            preclean_cfg,
+            preclean_thread,
         )
     });
     *st.live.active.lock().unwrap() = Some(Handle {
         stop: stop_flag,
         detected,
         stretches,
+        preclean,
     });
     Ok(())
 }
@@ -285,6 +389,8 @@ fn run_live(
     stop: Arc<AtomicBool>,
     detected: Arc<Mutex<Option<String>>>,
     stretches: Option<Arc<Stretches>>,
+    preclean_cfg: Option<PrecleanConfig>,
+    preclean_slot: Option<Arc<PrecleanSlot>>,
 ) {
     if stop.load(Ordering::Relaxed) { return; }
     let could_detect = detect_with.is_some();
@@ -341,10 +447,45 @@ fn run_live(
             let samples = audio::snapshot_16k(&st.audio);
             // Only this thread moves the cut, so it can't change before `begin`.
             let from = stretches.cut();
-            if let Some(end) = next_cut(&samples, from).filter(|_| stretches.begin().is_some()) {
+            let min_secs = if engine.batches() { MIN_STRETCH_SECS } else { MIN_STRETCH_SECS_LINEAR };
+            if let Some(end) = next_cut_min(&samples, from, min_secs).filter(|_| stretches.begin().is_some()) {
                 let text = asr::transcribe_text(asr::Caches::of(&st), engine, &samples[from..end], language.as_deref(), prompt);
+                let ok = text.is_ok();
                 stretches.land(end, text);
-                // A caption now would repeat the stretch's work.
+                // Show the landed stretch right away instead of waiting for the next caption poll.
+                let heard = stretches.text();
+                if !heard.is_empty() && !stop.load(Ordering::Relaxed) {
+                    let _ = app.emit("dictation-live", serde_json::json!({ "takeId": take_id, "text": heard }));
+                    // Pre-clean the stretches so far on the local LLM (abortable
+                    // within one decode step on key release) so the final pass
+                    // either hits 0 ms (no tail) or verifies this draft in giant
+                    // speculative batches.
+                    if ok {
+                        if let (Some(cfg), Some(slot)) = (&preclean_cfg, &preclean_slot) {
+                            if let Some(prior) = slot.begin() {
+                                let res = llm::cleanup(
+                                    &mut |_| {},
+                                    &st.llm,
+                                    &cfg.model,
+                                    &cfg.system_prompt,
+                                    &heard,
+                                    cfg.style.as_ref(),
+                                    cfg.target_lang.as_deref(),
+                                    cfg.transliterate,
+                                    prior.as_deref(),
+                                    Some(&stop),
+                                );
+                                match res {
+                                    Ok(cleaned) => {
+                                        let complete = !stop.load(Ordering::Relaxed);
+                                        slot.land(cfg.config_key.clone(), heard, cleaned, complete);
+                                    }
+                                    Err(_) => slot.cancel_or_fail(),
+                                }
+                            }
+                        }
+                    }
+                }
                 continue;
             }
         }
@@ -420,7 +561,7 @@ mod tests {
         let old_stop = Arc::new(AtomicBool::new(false));
         let old_language = Arc::new(Mutex::new(None));
         *live.active.lock().unwrap() = Some(Handle {
-            stop: old_stop.clone(), detected: old_language.clone(), stretches: None,
+            stop: old_stop.clone(), detected: old_language.clone(), stretches: None, preclean: None,
         });
         // The old native inference has not returned. Finish still releases it.
         assert_eq!(live.finish().language, None);
@@ -429,6 +570,7 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             detected: Arc::new(Mutex::new(Some("fr".into()))),
             stretches: None,
+            preclean: None,
         });
         // A late result cannot supply the language of the new take.
         *old_language.lock().unwrap() = Some("en".into());
@@ -505,5 +647,25 @@ mod tests {
         assert_eq!(voiced_secs(&quiet), 0.0);
         let mixed = [quiet.clone(), loud.clone()].concat();
         assert!((voiced_secs(&mixed) - 0.99).abs() < 0.01);
+    }
+
+    #[test]
+    fn preclean_slot_settles_in_flight_work_and_hands_over_prior_draft() {
+        let slot = Arc::new(PrecleanSlot::default());
+        assert_eq!(slot.begin(), Some(None));
+        assert_eq!(slot.begin(), None, "one preclean at a time");
+        let waiter = {
+            let s = slot.clone();
+            std::thread::spawn(move || s.settle())
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!waiter.is_finished(), "settle must wait while busy");
+        slot.land("k".into(), "first part".into(), "First part.".into(), true);
+        let res = waiter.join().unwrap().unwrap();
+        assert_eq!(res.cleaned, "First part.");
+        assert!(res.complete);
+        // Next stretch receives the previous cleaned text as its prior draft.
+        assert_eq!(slot.begin(), Some(Some("First part.".into())));
+        slot.cancel_or_fail();
     }
 }

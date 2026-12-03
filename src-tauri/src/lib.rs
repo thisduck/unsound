@@ -90,6 +90,8 @@ pub struct AppState {
     live: dictation::LiveState,
     /// Audio waiting for dictation processing, separate from the active mic.
     pending_dictations: dictation::PendingTakes,
+    /// Stretch cleanups produced while recording, matched by take id.
+    pending_precleans: dictation::PendingPrecleans,
     /// Most recent pipeline output, for the tray's "paste last take".
     pub last_output: Mutex<String>,
     /// Registered shortcut id → which mode it drives.
@@ -170,6 +172,9 @@ async fn stop_recording(app: AppHandle, recording_id: Option<String>) -> Result<
             .map(|_| state.audio.last_recording.lock().unwrap().clone());
         let result = result?;
         if let (Some(id), Some(samples)) = (recording_id, samples) {
+            if let Some(preclean) = live.preclean {
+                state.pending_precleans.insert(id.clone(), preclean);
+            }
             state.pending_dictations.insert(id, dictation::RecordedTake {
                 samples,
                 language: live.language,
@@ -200,6 +205,7 @@ fn stop_dictation_recording(app: &AppHandle, state: &AppState) -> Result<Recordi
 #[tauri::command]
 fn discard_recording(state: State<AppState>, recording_id: String) {
     let _ = state.pending_dictations.take(&recording_id);
+    let _ = state.pending_precleans.take(&recording_id);
 }
 
 #[tauri::command]
@@ -288,18 +294,41 @@ fn vocab_prompt(app: &AppHandle) -> Option<String> {
 /// window, or the overlay bubble) as you speak, and — with the language on
 /// auto — language detection. The final cleaned text still lands at stop.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn start_live_dictation(
     app: AppHandle,
     take_id: String,
     model_id: String,
     language: Option<String>,
+    llm_model_id: Option<String>,
+    prompt: Option<String>,
+    style_id: Option<String>,
+    target_lang: Option<String>,
+    transliterate: Option<bool>,
 ) -> Result<(), String> {
     // Validate the model is present; the engine is built on the live thread.
     models::downloaded_model_path(&app, &model_id)?;
     let initial_prompt = vocab_prompt(&app);
+    let transliterate = transliterate.unwrap_or(false);
+    let preclean_cfg = llm_model_id
+        .as_deref()
+        .and_then(|id| models::llm_model(&app, id).ok().map(|m| (id.to_string(), m)))
+        .filter(|(_, m)| matches!(m, llm::Model::Local(_)))
+        .map(|(llm_id, model)| {
+            let (system_prompt, style) = cleanup_setup(&app, prompt, style_id);
+            let config_key = cleanup_config_key(&llm_id, &system_prompt, style.as_ref(), target_lang.as_deref(), transliterate);
+            dictation::PrecleanConfig {
+                config_key,
+                model,
+                system_prompt,
+                style,
+                target_lang,
+                transliterate,
+            }
+        });
     // Keep model setup off the main thread.
     tauri::async_runtime::spawn_blocking(move || {
-        dictation::start(&app, take_id, model_id, language, initial_prompt)
+        dictation::start(&app, take_id, model_id, language, initial_prompt, preclean_cfg)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -400,6 +429,22 @@ async fn warm_llm(
     .map_err(|e| e.to_string())?
 }
 
+fn cleanup_config_key(
+    model_id: &str,
+    system_prompt: &str,
+    style: Option<&settings::Style>,
+    target_lang: Option<&str>,
+    transliterate: bool,
+) -> String {
+    let style_sig = style
+        .map(|s| format!("{}\x1f{}\x1f{}\x1f{}", s.id, s.notes, s.lowercase, s.samples.join("\x1e")))
+        .unwrap_or_default();
+    format!(
+        "{model_id}\0{system_prompt}\0{style_sig}\0{}\0{transliterate}",
+        target_lang.unwrap_or(""),
+    )
+}
+
 #[tauri::command]
 async fn cleanup_text(
     app: AppHandle,
@@ -414,11 +459,25 @@ async fn cleanup_text(
     let _work = updates::work_permit()?;
     let model = models::llm_model(&app, &model_id)?;
     let (system_prompt, style) = cleanup_setup(&app, prompt, style_id);
+    let config_key = cleanup_config_key(&model_id, &system_prompt, style.as_ref(), target_lang.as_deref(), transliterate);
     let emitter = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        llm::cleanup_text(
-            &app,
+        let preclean = take_id
+            .as_deref()
+            .and_then(|id| state.pending_precleans.take(id))
+            .and_then(|slot| slot.settle())
+            .filter(|p| p.config_key == config_key);
+        if let Some(p) = preclean.as_ref().filter(|p| p.complete && p.raw == text) {
+            let _ = app.emit("llm-token", serde_json::json!({ "takeId": take_id, "chunk": &p.cleaned }));
+            return Ok(p.cleaned.clone());
+        }
+        let prior = preclean.as_ref().map(|p| p.cleaned.as_str());
+        let emit = &mut |t: &str| {
+            let _ = app.emit("llm-token", serde_json::json!({ "takeId": take_id, "chunk": t }));
+        };
+        llm::cleanup(
+            emit,
             &state.llm,
             &model,
             &system_prompt,
@@ -426,7 +485,8 @@ async fn cleanup_text(
             style.as_ref(),
             target_lang.as_deref(),
             transliterate,
-            take_id.as_deref(),
+            prior,
+            None,
         )
     })
     .await
@@ -469,9 +529,27 @@ async fn cleanup_and_deliver(
     let _work = updates::work_permit()?;
     let model = models::llm_model(&app, &model_id)?;
     let (system_prompt, style) = cleanup_setup(&app, prompt, style_id);
+    let config_key = cleanup_config_key(&model_id, &system_prompt, style.as_ref(), target_lang.as_deref(), transliterate);
     let target = frontapp::frontmost_app();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let preclean = take_id
+            .as_deref()
+            .and_then(|id| state.pending_precleans.take(id))
+            .and_then(|slot| slot.settle())
+            .filter(|p| p.config_key == config_key);
+        if let Some(p) = preclean.as_ref().filter(|p| p.complete && p.raw == text) {
+            let _ = app.emit("llm-token", serde_json::json!({ "takeId": take_id, "chunk": &p.cleaned }));
+            let _ = app.emit("llm-done", true);
+            *state.last_output.lock().unwrap() = p.cleaned.clone();
+            let err = deliver::deliver_text(&app, &p.cleaned).err();
+            return Ok(Delivery {
+                refined: Some(p.cleaned.clone()),
+                target: target.unwrap_or_default(),
+                error: err,
+            });
+        }
+        let prior = preclean.as_ref().map(|p| p.cleaned.as_str());
         let mut typer = deliver::StreamTyper::start(&app, target.clone());
         let result = llm::cleanup(
             &mut |chunk: &str| {
@@ -485,6 +563,8 @@ async fn cleanup_and_deliver(
             style.as_ref(),
             target_lang.as_deref(),
             transliterate,
+            prior,
+            None,
         );
         let _ = app.emit("llm-done", result.is_ok());
         let target = target.unwrap_or_default();

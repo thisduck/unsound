@@ -1,3 +1,4 @@
+#[cfg(not(target_os = "macos"))]
 use enigo::{Enigo, Keyboard, Settings as EnigoSettings};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -21,8 +22,8 @@ fn with_trailing_space(text: &str) -> String {
 }
 
 fn type_on_main(app: &AppHandle, text: String) -> Result<(), String> {
-    // enigo goes through macOS input APIs that must run on the main thread
-    // (they assert otherwise since macOS 26).
+    // Run on the main thread (matches macOS 26 input-API expectations and keeps
+    // our thread-local CGEventSource alive across calls without Send unsafety).
     let (tx, rx) = mpsc::channel::<Result<(), String>>();
     app.run_on_main_thread(move || {
         let _ = tx.send(type_text(&text));
@@ -32,6 +33,133 @@ fn type_on_main(app: &AppHandle, text: String) -> Result<(), String> {
         .map_err(|_| "typing the text timed out".to_string())?
 }
 
+/// One keystroke operation: either a special key (`\t`, `\n`) or a UTF-16
+/// slice of at most 20 code units (macOS `CGEventKeyboardSetUnicodeString`'s
+/// per-event limit), never splitting a surrogate pair.
+#[derive(Debug, PartialEq, Eq)]
+enum KeyOp {
+    Tab,
+    Return,
+    Unicode(Vec<u16>),
+}
+
+/// Split `text` into macOS CGEvent-sized keystroke operations.
+fn plan_key_ops(text: &str) -> Vec<KeyOp> {
+    const MAX_UTF16: usize = 20;
+    let mut ops = Vec::new();
+    let mut buf: Vec<u16> = Vec::with_capacity(MAX_UTF16);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\t' => {
+                if !buf.is_empty() {
+                    ops.push(KeyOp::Unicode(std::mem::take(&mut buf)));
+                }
+                ops.push(KeyOp::Tab);
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if !buf.is_empty() {
+                    ops.push(KeyOp::Unicode(std::mem::take(&mut buf)));
+                }
+                ops.push(KeyOp::Return);
+            }
+            '\n' => {
+                if !buf.is_empty() {
+                    ops.push(KeyOp::Unicode(std::mem::take(&mut buf)));
+                }
+                ops.push(KeyOp::Return);
+            }
+            c => {
+                let mut enc = [0u16; 2];
+                let units = c.encode_utf16(&mut enc);
+                if buf.len() + units.len() > MAX_UTF16 {
+                    ops.push(KeyOp::Unicode(std::mem::take(&mut buf)));
+                }
+                buf.extend_from_slice(units);
+            }
+        }
+    }
+    if !buf.is_empty() {
+        ops.push(KeyOp::Unicode(buf));
+    }
+    ops
+}
+
+/// Post synthesized Unicode keystrokes directly via Quartz `CGEvent`, reusing
+/// one persistent `CGEventSource` on the main thread. Avoids `enigo`'s
+/// `Drop` handler, which slept 20 ms per 20-char chunk on the main thread
+/// (480 ms+ on a paragraph, and 20 ms on every streamed token batch).
+#[cfg(target_os = "macos")]
+fn type_text(text: &str) -> Result<(), String> {
+    use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, KeyCode};
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+    use std::cell::RefCell;
+    use std::time::Duration;
+
+    thread_local! {
+        static EVENT_SOURCE: RefCell<Option<CGEventSource>> = const { RefCell::new(None) };
+    }
+
+    let ops = plan_key_ops(text);
+    if ops.is_empty() {
+        return Ok(());
+    }
+
+    EVENT_SOURCE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+                .map_err(|()| "keystroke synthesis unavailable (is Accessibility allowed?)".to_string())?;
+            *slot = Some(src);
+        }
+        let source = slot.as_ref().unwrap();
+        let last = ops.len() - 1;
+        for (i, op) in ops.into_iter().enumerate() {
+            match op {
+                KeyOp::Tab => {
+                    post_keycode(source, KeyCode::TAB)?;
+                }
+                KeyOp::Return => {
+                    post_keycode(source, KeyCode::RETURN)?;
+                }
+                KeyOp::Unicode(units) => {
+                    let event = CGEvent::new_keyboard_event(source.clone(), 0, true)
+                        .map_err(|()| "typing failed (is Accessibility allowed?)".to_string())?;
+                    event.set_string_from_utf16_unchecked(&units);
+                    event.set_flags(CGEventFlags::CGEventFlagNull);
+                    event.post(CGEventTapLocation::HID);
+                }
+            }
+            // Brief spacing only between consecutive chunks of a multi-chunk
+            // burst so Chromium/Electron HID queues keep exact order; single
+            // streaming batches pay 0 µs.
+            if i < last {
+                std::thread::sleep(Duration::from_micros(500));
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn post_keycode(
+    source: &core_graphics::event_source::CGEventSource,
+    keycode: core_graphics::event::CGKeyCode,
+) -> Result<(), String> {
+    use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
+    for down in [true, false] {
+        let event = CGEvent::new_keyboard_event(source.clone(), keycode, down)
+            .map_err(|()| "typing failed (is Accessibility allowed?)".to_string())?;
+        event.set_flags(CGEventFlags::CGEventFlagNull);
+        event.post(CGEventTapLocation::HID);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
 fn type_text(text: &str) -> Result<(), String> {
     let mut enigo = Enigo::new(&EnigoSettings::default())
         .map_err(|e| format!("keystroke synthesis unavailable: {e}"))?;
@@ -245,5 +373,29 @@ mod tests {
         let typed = t.abort();
         assert_eq!(typed.text, *screen.lock().unwrap());
         assert!(typed.stopped.is_none());
+    }
+
+    #[test]
+    fn plan_key_ops_splits_utf16_chunks_without_breaking_surrogate_pairs() {
+        // 19 ASCII chars + 1 emoji (2 UTF-16 units) = 21 units → must split before the emoji.
+        let s = format!("{}🚀hi\r\nnext\tend", "a".repeat(19));
+        let ops = plan_key_ops(&s);
+        assert_eq!(
+            ops,
+            vec![
+                KeyOp::Unicode("a".repeat(19).encode_utf16().collect()),
+                KeyOp::Unicode("🚀hi".encode_utf16().collect()),
+                KeyOp::Return,
+                KeyOp::Unicode("next".encode_utf16().collect()),
+                KeyOp::Tab,
+                KeyOp::Unicode("end".encode_utf16().collect()),
+            ]
+        );
+        // Every Unicode op fits within CGEventKeyboardSetUnicodeString's 20-unit cap.
+        for op in &ops {
+            if let KeyOp::Unicode(u) = op {
+                assert!(u.len() <= 20);
+            }
+        }
     }
 }

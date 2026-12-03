@@ -409,7 +409,19 @@ export default function App() {
     start: async (take) => {
       await api.startRecording();
       // Await startup so a quick release cannot stop a worker before it starts.
-      if (take.stt) await api.startLiveDictation(take.id, take.stt.id, take.language || undefined).catch(() => {});
+      if (take.stt) {
+        const { transliterate, targetName } = outputLang(take.outLang);
+        await api.startLiveDictation(
+          take.id,
+          take.stt.id,
+          take.language || undefined,
+          take.llm?.id,
+          take.prompt || undefined,
+          take.style || undefined,
+          targetName,
+          transliterate,
+        ).catch(() => {});
+      }
     },
     finish: async (take, cancelled) => {
       const keep = !cancelled && !!take.stt;

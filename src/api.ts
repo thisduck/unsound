@@ -356,8 +356,26 @@ export const api = {
       targetLang: targetLang ?? null,
       transliterate,
     }),
-  startLiveDictation: (takeId: string, modelId: string, language?: string) =>
-    invoke<void>("start_live_dictation", { takeId, modelId, language: language ?? null }),
+  startLiveDictation: (
+    takeId: string,
+    modelId: string,
+    language?: string,
+    llmModelId?: string,
+    prompt?: string,
+    styleId?: string,
+    targetLang?: string,
+    transliterate = false,
+  ) =>
+    invoke<void>("start_live_dictation", {
+      takeId,
+      modelId,
+      language: language ?? null,
+      llmModelId: llmModelId ?? null,
+      prompt: prompt ?? null,
+      styleId: styleId ?? null,
+      targetLang: targetLang ?? null,
+      transliterate,
+    }),
   stopLiveDictation: () => invoke<void>("stop_live_dictation"),
   cleanupText: (
     modelId: string,

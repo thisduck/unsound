@@ -1,5 +1,6 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
@@ -17,6 +18,9 @@ pub struct RecordingResult {
 struct ActiveRecording {
     stop_tx: mpsc::Sender<()>,
     done_rx: mpsc::Receiver<()>,
+    /// Set before sending `stop_tx` so the audio callback stops appending
+    /// immediately without `stop_recording` blocking on CoreAudio teardown.
+    stopped: Arc<AtomicBool>,
     buffer: Arc<Mutex<Vec<f32>>>,
     sample_rate: u32,
     channels: u16,
@@ -24,12 +28,16 @@ struct ActiveRecording {
     /// once it's been drained (it's on disk by then), so indices into the
     /// buffer are offset by what's been trimmed — memory stays flat for hours.
     base: usize,
-    /// Absolute raw index already handed out by `drain_16k`.
+    /// Absolute raw index already handed out by `drain_16k` (or incrementally
+    /// resampled into `resampled_16k` for dictation).
     drained: usize,
-    /// Streaming resampler for `drain_16k`: one continuous filter across
-    /// drains, so chunk boundaries add no padding (a fresh resampler per 1 s
-    /// chunk drifted the mic timeline ~4.5 s/hour against system audio).
+    /// Streaming resampler for `drain_16k` and incremental dictation resampling:
+    /// one continuous filter across calls, so chunk boundaries add no padding
+    /// and dictation stop only processes the last few milliseconds.
     stream: Option<StreamResampler>,
+    /// Incrementally resampled 16 kHz mono audio for dictation takes, so live
+    /// polls and `stop_recording` never re-resample from sample zero.
+    resampled_16k: Vec<f32>,
     owner: Owner,
     /// Open taps: id → absolute raw start index (frame-aligned). A tap is a
     /// slice of the running recording claimed by someone else — dictation or
@@ -48,6 +56,9 @@ pub enum Owner {
 #[derive(Default)]
 pub struct AudioState {
     active: Mutex<Option<ActiveRecording>>,
+    /// CoreAudio stream teardown from the previous dictation take, awaited
+    /// before opening a fresh stream so teardown stays off the stop path.
+    closing: Mutex<Option<mpsc::Receiver<()>>>,
     /// The last finished recording, as 16 kHz mono samples ready for whisper.
     pub last_recording: Mutex<Vec<f32>>,
     /// A dictation take running as a tap on a meeting's recording.
@@ -55,10 +66,92 @@ pub struct AudioState {
     pub capture_error: Arc<Mutex<Option<String>>>,
 }
 
+/// 21-tap Blackman-windowed low-pass FIR for exact 48 kHz → 16 kHz (3:1)
+/// decimation (cutoff 7.44 kHz, unity DC gain, zero table-init overhead).
+const DECIM3_TAPS: [f32; 21] = [
+    -0.000_074_31,
+     0.000_706_88,
+     0.003_224_13,
+     0.003_701_70,
+    -0.006_146_43,
+    -0.026_058_88,
+    -0.031_342_95,
+     0.017_037_78,
+     0.129_323_83,
+     0.254_614_68,
+     0.310_027_13,
+     0.254_614_68,
+     0.129_323_83,
+     0.017_037_78,
+    -0.031_342_95,
+    -0.026_058_88,
+    -0.006_146_43,
+     0.003_701_70,
+     0.003_224_13,
+     0.000_706_88,
+    -0.000_074_31,
+];
+
+/// Fast exact 3:1 decimator (48 kHz → 16 kHz) with continuous overlap state.
+struct Decimator3 {
+    /// Holds 10 samples of leading history + unprocessed input.
+    buf: Vec<f32>,
+}
+
+impl Decimator3 {
+    const HALF: usize = DECIM3_TAPS.len() / 2; // 10
+
+    fn new() -> Self {
+        Self { buf: vec![0.0; Self::HALF] }
+    }
+
+    fn push(&mut self, mono: &[f32]) -> Vec<f32> {
+        self.buf.extend_from_slice(mono);
+        let taps = DECIM3_TAPS.len();
+        if self.buf.len() < taps {
+            return Vec::new();
+        }
+        let n_out = (self.buf.len() - taps) / 3 + 1;
+        let mut out = Vec::with_capacity(n_out);
+        for i in 0..n_out {
+            let s = &self.buf[i * 3..i * 3 + taps];
+            let mut acc = 0.0f32;
+            for k in 0..taps {
+                acc += s[k] * DECIM3_TAPS[k];
+            }
+            out.push(acc);
+        }
+        self.buf.drain(..n_out * 3);
+        out
+    }
+
+    fn flush(&mut self) -> Vec<f32> {
+        let tail = self.buf.len().saturating_sub(Self::HALF);
+        if tail == 0 {
+            return Vec::new();
+        }
+        let keep = tail / 3;
+        if keep == 0 {
+            self.buf.truncate(Self::HALF);
+            return Vec::new();
+        }
+        let pad = vec![0.0f32; Self::HALF + 3];
+        let mut out = self.push(&pad);
+        out.truncate(keep);
+        out
+    }
+}
+
+enum ResamplerKind {
+    PassThrough,
+    Decim3(Decimator3),
+    Sinc(rubato::SincFixedIn<f32>),
+}
+
 /// A continuous downmix + resample to 16 kHz mono. Input that doesn't fill a
 /// whole resampler chunk waits for the next call instead of being padded.
 struct StreamResampler {
-    resampler: Option<rubato::SincFixedIn<f32>>,
+    kind: ResamplerKind,
     pending: Vec<f32>,
 }
 
@@ -66,34 +159,39 @@ const STREAM_CHUNK: usize = 1024;
 
 impl StreamResampler {
     fn new(from: u32) -> Result<Self, String> {
-        let resampler = if from == WHISPER_SAMPLE_RATE {
-            None
+        let kind = if from == WHISPER_SAMPLE_RATE {
+            ResamplerKind::PassThrough
+        } else if from == WHISPER_SAMPLE_RATE * 3 {
+            ResamplerKind::Decim3(Decimator3::new())
         } else {
-            Some(new_resampler(from, WHISPER_SAMPLE_RATE, STREAM_CHUNK)?)
+            ResamplerKind::Sinc(new_resampler(from, WHISPER_SAMPLE_RATE, STREAM_CHUNK)?)
         };
         Ok(Self {
-            resampler,
+            kind,
             pending: Vec::new(),
         })
     }
 
     fn push(&mut self, mono: &[f32]) -> Vec<f32> {
         use rubato::Resampler;
-        let Some(r) = self.resampler.as_mut() else {
-            return mono.to_vec();
-        };
-        self.pending.extend_from_slice(mono);
-        let mut out = Vec::new();
-        let mut pos = 0;
-        while pos + STREAM_CHUNK <= self.pending.len() {
-            match r.process(&[&self.pending[pos..pos + STREAM_CHUNK]], None) {
-                Ok(frames) => out.extend_from_slice(&frames[0]),
-                Err(e) => eprintln!("[audio] resample failed: {e}"),
+        match &mut self.kind {
+            ResamplerKind::PassThrough => mono.to_vec(),
+            ResamplerKind::Decim3(d) => d.push(mono),
+            ResamplerKind::Sinc(r) => {
+                self.pending.extend_from_slice(mono);
+                let mut out = Vec::new();
+                let mut pos = 0;
+                while pos + STREAM_CHUNK <= self.pending.len() {
+                    match r.process(&[&self.pending[pos..pos + STREAM_CHUNK]], None) {
+                        Ok(frames) => out.extend_from_slice(&frames[0]),
+                        Err(e) => eprintln!("[audio] resample failed: {e}"),
+                    }
+                    pos += STREAM_CHUNK;
+                }
+                self.pending.drain(..pos);
+                out
             }
-            pos += STREAM_CHUNK;
         }
-        self.pending.drain(..pos);
-        out
     }
 }
 
@@ -124,12 +222,18 @@ pub fn start_recording(
     device_name: String,
     owner: Owner,
 ) -> Result<(), String> {
+    // Wait for any previous dictation stream to finish tearing down on
+    // CoreAudio before opening a fresh one.
+    if let Some(prev) = state.closing.lock().unwrap().take() {
+        let _ = prev.recv_timeout(std::time::Duration::from_secs(2));
+    }
     let mut active = state.active.lock().unwrap();
     if active.is_some() {
         return Err("already recording".into());
     }
 
     let buffer: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    let stopped = Arc::new(AtomicBool::new(false));
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let (done_tx, done_rx) = mpsc::channel::<()>();
     // The cpal stream is !Send, so it lives on its own thread; this channel
@@ -137,6 +241,7 @@ pub fn start_recording(
     let (config_tx, config_rx) = mpsc::channel::<Result<(u32, u16), String>>();
 
     let thread_buffer = buffer.clone();
+    let thread_stopped = stopped.clone();
     let failure = state.capture_error.clone();
     *failure.lock().unwrap() = None;
     std::thread::spawn(move || {
@@ -155,12 +260,16 @@ pub fn start_recording(
             let mut since_emit = 0usize;
             let app = app.clone();
             let buf = thread_buffer.clone();
+            let stp = thread_stopped.clone();
 
             let stream = match config.sample_format() {
                 cpal::SampleFormat::F32 => device
                     .build_input_stream(
                         config.clone().into(),
                         move |data: &[f32], _: &_| {
+                            if stp.load(Ordering::Relaxed) {
+                                return;
+                            }
                             let mut buf = buf.lock().unwrap();
                             buf.extend_from_slice(data);
                             since_emit += data.len();
@@ -180,6 +289,9 @@ pub fn start_recording(
                     .build_input_stream(
                         config.clone().into(),
                         move |data: &[i16], _: &_| {
+                            if stp.load(Ordering::Relaxed) {
+                                return;
+                            }
                             let mut buf = buf.lock().unwrap();
                             buf.extend(data.iter().map(|&s| s as f32 / i16::MAX as f32));
                         },
@@ -191,6 +303,9 @@ pub fn start_recording(
                     .build_input_stream(
                         config.clone().into(),
                         move |data: &[u16], _: &_| {
+                            if stp.load(Ordering::Relaxed) {
+                                return;
+                            }
                             let mut buf = buf.lock().unwrap();
                             buf.extend(
                                 data.iter()
@@ -228,12 +343,14 @@ pub fn start_recording(
     *active = Some(ActiveRecording {
         stop_tx,
         done_rx,
+        stopped,
         buffer,
         sample_rate,
         channels,
         base: 0,
         drained: 0,
         stream: None,
+        resampled_16k: Vec::new(),
         owner,
         taps: Vec::new(),
         next_tap: 1,
@@ -387,33 +504,32 @@ pub fn hand_over_to_dictation(state: &AudioState) -> bool {
     rec.base = 0;
     rec.drained = 0;
     rec.stream = None;
+    rec.resampled_16k.clear();
     rec.owner = Owner::Dictation;
     rec.taps.clear();
     true
 }
 
 /// A copy of the *entire* audio captured so far, as 16 kHz mono — for live
-/// dictation captions, which re-transcribe the whole take as it grows. Unlike
-/// `drain_16k` this doesn't advance any cursor, so it never disturbs the final
-/// transcription taken at stop. Empty when not recording.
+/// dictation captions and stretch cutting. Incrementally resamples only newly
+/// arrived audio so neither live polls nor `stop_recording` re-process the
+/// recording from sample zero. Empty when not recording.
 pub fn snapshot_16k(state: &AudioState) -> Vec<f32> {
     // Dictating during a meeting: the take is just the tapped slice.
     if let Some(tap) = *state.dictation_tap.lock().unwrap() {
         return tap_snapshot(state, tap);
     }
-    let active = state.active.lock().unwrap();
-    let Some(rec) = active.as_ref() else {
+    let mut active = state.active.lock().unwrap();
+    let Some(rec) = active.as_mut() else {
         return Vec::new();
     };
-    let raw = rec.buffer.lock().unwrap().clone();
-    let (sample_rate, channels) = (rec.sample_rate, rec.channels);
-    drop(active);
-    let mono = downmix(&raw, channels);
-    resample(&mono, sample_rate, WHISPER_SAMPLE_RATE).unwrap_or_default()
+    let newly_resampled = drain_recording(rec);
+    rec.resampled_16k.extend_from_slice(&newly_resampled);
+    rec.resampled_16k.clone()
 }
 
 pub fn stop_recording(state: &AudioState) -> Result<RecordingResult, String> {
-    let rec = {
+    let mut rec = {
         let mut active = state.active.lock().unwrap();
         match active.as_ref().map(|r| r.owner) {
             None => return Err("not recording".into()),
@@ -423,12 +539,18 @@ pub fn stop_recording(state: &AudioState) -> Result<RecordingResult, String> {
         }
     };
 
+    // Stop the callback immediately and let CoreAudio tear down the stream off
+    // the critical path (`start_recording` awaits it before opening another).
+    rec.stopped.store(true, Ordering::Relaxed);
     let _ = rec.stop_tx.send(());
-    let _ = rec.done_rx.recv_timeout(std::time::Duration::from_secs(5));
 
-    let raw = std::mem::take(&mut *rec.buffer.lock().unwrap());
-    let mono = downmix(&raw, rec.channels);
-    let samples = resample(&mono, rec.sample_rate, WHISPER_SAMPLE_RATE)?;
+    let tail = drain_recording(&mut rec);
+    let mut samples = std::mem::take(&mut rec.resampled_16k);
+    samples.extend_from_slice(&tail);
+    if let Some(rest) = flush_recording(&mut rec) {
+        samples.extend_from_slice(&rest);
+    }
+    *state.closing.lock().unwrap() = Some(rec.done_rx);
 
     let result = RecordingResult {
         duration_secs: samples.len() as f32 / WHISPER_SAMPLE_RATE as f32,
@@ -475,9 +597,19 @@ mod reliability_tests {
         let (_, done_rx) = mpsc::channel();
         let buffer = Arc::new(Mutex::new(Vec::new()));
         *state.active.lock().unwrap() = Some(ActiveRecording {
-            stop_tx, done_rx, buffer: buffer.clone(), sample_rate: 16_000,
-            channels: 1, base: 0, drained: 0, stream: None,
-            owner: Owner::Meeting, taps: Vec::new(), next_tap: 0,
+            stop_tx,
+            done_rx,
+            stopped: Arc::new(AtomicBool::new(false)),
+            buffer: buffer.clone(),
+            sample_rate: 16_000,
+            channels: 1,
+            base: 0,
+            drained: 0,
+            stream: None,
+            resampled_16k: Vec::new(),
+            owner: Owner::Meeting,
+            taps: Vec::new(),
+            next_tap: 0,
         });
         buffer
     }
@@ -589,15 +721,23 @@ fn flush_recording(rec: &mut ActiveRecording) -> Option<Vec<f32>> {
     use rubato::Resampler;
     let rate = rec.sample_rate;
     let stream = rec.stream.as_mut()?;
-    let pending = std::mem::take(&mut stream.pending);
-    let r = stream.resampler.as_mut()?;
-    if pending.is_empty() {
-        return None;
+    match &mut stream.kind {
+        ResamplerKind::PassThrough => None,
+        ResamplerKind::Decim3(d) => {
+            let out = d.flush();
+            (!out.is_empty()).then_some(out)
+        }
+        ResamplerKind::Sinc(r) => {
+            let pending = std::mem::take(&mut stream.pending);
+            if pending.is_empty() {
+                return None;
+            }
+            let out = r.process_partial(Some(&[&pending[..]]), None).ok()?;
+            // Padding produced output past the real input; keep only its share.
+            let keep = pending.len() * WHISPER_SAMPLE_RATE as usize / rate.max(1) as usize;
+            Some(out[0][..keep.min(out[0].len())].to_vec())
+        }
     }
-    let out = r.process_partial(Some(&[&pending[..]]), None).ok()?;
-    // Padding produced output past the real input; keep only its share.
-    let keep = pending.len() * WHISPER_SAMPLE_RATE as usize / rate.max(1) as usize;
-    Some(out[0][..keep.min(out[0].len())].to_vec())
 }
 
 fn downmix(samples: &[f32], channels: u16) -> Vec<f32> {
@@ -614,6 +754,12 @@ fn downmix(samples: &[f32], channels: u16) -> Vec<f32> {
 fn resample(input: &[f32], from: u32, to: u32) -> Result<Vec<f32>, String> {
     if from == to || input.is_empty() {
         return Ok(input.to_vec());
+    }
+    if from == to * 3 {
+        let mut d = Decimator3::new();
+        let mut out = d.push(input);
+        out.extend_from_slice(&d.flush());
+        return Ok(out);
     }
     use rubato::Resampler;
     let chunk = 1024;
@@ -671,5 +817,36 @@ mod tests {
         let diff = expected as i64 - out as i64;
         // Only what's still waiting inside the filter may be missing.
         assert!((0..=STREAM_CHUNK as i64).contains(&diff), "diff {diff}");
+    }
+
+    #[test]
+    fn decimator3_preserves_dc_and_speech_sine_and_streaming_matches_oneshot() {
+        let input: Vec<f32> = (0..48_000)
+            .map(|i| 0.3 + 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let oneshot = resample(&input, 48_000, 16_000).unwrap();
+        assert_eq!(oneshot.len(), 16_000);
+        // Steady state preserves 440 Hz sine + 0.3 DC offset cleanly.
+        for i in 100..15_900 {
+            let expected = 0.3 + 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin();
+            assert!((oneshot[i] - expected).abs() < 1e-3, "sample {i}: got {}, expected {expected}", oneshot[i]);
+        }
+        // Streaming in irregular chunks matches one-shot exactly.
+        let mut s = StreamResampler::new(48_000).unwrap();
+        let mut streamed = Vec::new();
+        let mut pos = 0;
+        for step in [512, 1024, 333, 4096, 17, 12000] {
+            let end = (pos + step).min(input.len());
+            streamed.extend_from_slice(&s.push(&input[pos..end]));
+            pos = end;
+        }
+        streamed.extend_from_slice(&s.push(&input[pos..]));
+        if let ResamplerKind::Decim3(d) = &mut s.kind {
+            streamed.extend_from_slice(&d.flush());
+        }
+        assert_eq!(streamed.len(), oneshot.len());
+        for (a, b) in streamed.iter().zip(&oneshot) {
+            assert!((a - b).abs() < 1e-6);
+        }
     }
 }

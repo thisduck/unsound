@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
 
 mod filter;
 pub(crate) use filter::sanitize_unscored;
@@ -70,11 +70,70 @@ fn with_leading_silence(samples: &[f32]) -> Vec<f32> {
     padded
 }
 
-/// Caches the most recently used whisper model so switching between
-/// recordings doesn't reload multi-hundred-MB weights every time.
+/// Size Whisper's encoder context to the clip length in clean multiples of 256
+/// frames (so Metal keeps one compiled graph per bucket). Below 512 frames
+/// (~10.2 s), Whisper Large v3 Turbo loses its end-of-speech anchor and loops.
+fn dictation_audio_ctx(ctx: &WhisperContext, padded_samples: usize) -> Option<i32> {
+    if ctx.n_audio_ctx() != 1500 {
+        return None;
+    }
+    let secs = padded_samples as f64 / 16_000.0;
+    if secs <= 8.5 {
+        Some(512)
+    } else if secs <= 13.5 {
+        Some(768)
+    } else if secs <= 18.5 {
+        Some(1024)
+    } else {
+        None
+    }
+}
+
+struct LoadedWhisper {
+    path: String,
+    /// Declared before `ctx`: cached state is dropped before its context.
+    /// Holds one reusable state for sequential calls; concurrent callers
+    /// allocate a fresh state instead of blocking.
+    state: Mutex<Option<WhisperState>>,
+    ctx: Arc<WhisperContext>,
+}
+
+struct CachedState {
+    owner: Arc<LoadedWhisper>,
+    state: Option<WhisperState>,
+}
+
+impl std::ops::Deref for CachedState {
+    type Target = WhisperState;
+    fn deref(&self) -> &Self::Target {
+        self.state.as_ref().expect("state held until drop")
+    }
+}
+
+impl std::ops::DerefMut for CachedState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.state.as_mut().expect("state held until drop")
+    }
+}
+
+impl Drop for CachedState {
+    fn drop(&mut self) {
+        if let Some(ws) = self.state.take() {
+            if let Ok(mut slot) = self.owner.state.lock() {
+                if slot.is_none() {
+                    *slot = Some(ws);
+                }
+            }
+        }
+    }
+}
+
+/// Caches the most recently used whisper model and one reusable state so
+/// back-to-back dictations don't reload weights or reallocate Metal scratch
+/// buffers (`create_state` costs 15–70 ms per call).
 #[derive(Default)]
 pub struct SttState {
-    loaded: Mutex<Option<(String, Arc<WhisperContext>)>>,
+    loaded: Mutex<Option<Arc<LoadedWhisper>>>,
 }
 
 impl SttState {
@@ -84,35 +143,55 @@ impl SttState {
         *self.loaded.lock().unwrap() = None;
     }
 
-    fn context_for(&self, model_path: &Path) -> Result<Arc<WhisperContext>, String> {
+    fn loaded_for(&self, model_path: &Path) -> Result<Arc<LoadedWhisper>, String> {
         let key = model_path.to_string_lossy().to_string();
         let mut loaded = self.loaded.lock().unwrap();
-        if let Some((path, ctx)) = loaded.as_ref() {
-            if *path == key {
-                return Ok(ctx.clone());
+        if let Some(entry) = loaded.as_ref() {
+            if entry.path == key {
+                return Ok(entry.clone());
             }
         }
+        // Drop old model + state before loading another.
+        *loaded = None;
         // whisper-rs defaults flash attention off (whisper.cpp itself defaults
         // it on); with Metal it cuts transcription time by 15-40%.
         let mut params = WhisperContextParameters::default();
         params.flash_attn(true);
         let ctx = WhisperContext::new_with_params(&key, params)
             .map_err(|e| format!("failed to load whisper model: {e}"))?;
-        let ctx = Arc::new(ctx);
-        *loaded = Some((key, ctx.clone()));
-        Ok(ctx)
+        let entry = Arc::new(LoadedWhisper {
+            path: key,
+            state: Mutex::new(None),
+            ctx: Arc::new(ctx),
+        });
+        *loaded = Some(entry.clone());
+        Ok(entry)
+    }
+
+    fn acquire_state(&self, model_path: &Path) -> Result<(Arc<WhisperContext>, CachedState), String> {
+        let owner = self.loaded_for(model_path)?;
+        let ws = match owner.state.lock().unwrap().take() {
+            Some(ws) => ws,
+            None => owner
+                .ctx
+                .create_state()
+                .map_err(|e| format!("failed to create whisper state: {e}"))?,
+        };
+        let ctx = owner.ctx.clone();
+        Ok((ctx, CachedState { owner, state: Some(ws) }))
     }
 
     /// Preload the model and compile its Metal kernels by running one throwaway
-    /// decode, so the first real transcription of a meeting isn't slow.
+    /// decode (at the short dictation `audio_ctx` bucket), so the first real
+    /// take isn't slow.
     pub fn warmup(&self, model_path: &Path) -> Result<(), String> {
-        let ctx = self.context_for(model_path)?;
-        let mut ws = ctx
-            .create_state()
-            .map_err(|e| format!("failed to create whisper state: {e}"))?;
-        let params = decode_params(1, Some("en"));
+        let (ctx, mut ws) = self.acquire_state(model_path)?;
+        let mut params = decode_params(1, Some("en"));
         // ~0.3s of silence is enough to build the graph and compile kernels.
         let warm = vec![0.0f32; 4800];
+        if let Some(a) = dictation_audio_ctx(&ctx, warm.len()) {
+            params.set_audio_ctx(a);
+        }
         let _ = ws.full(params, &warm);
         Ok(())
     }
@@ -127,14 +206,11 @@ pub fn detect_language(
     model_path: &Path,
     samples: &[f32],
 ) -> Result<Option<String>, String> {
-    let ctx = state.context_for(model_path)?;
+    let (ctx, mut ws) = state.acquire_state(model_path)?;
     // English-only models ignore the language anyway.
     if !ctx.is_multilingual() {
         return Ok(Some("en".into()));
     }
-    let mut ws = ctx
-        .create_state()
-        .map_err(|e| format!("failed to create whisper state: {e}"))?;
     // Match what `transcribe` feeds Whisper, whose own detection this replaces.
     let window = &samples[..samples.len().min(30 * 16_000)];
     let threads = n_threads() as usize;
@@ -175,10 +251,7 @@ pub fn transcribe_until(
     if is_effectively_silent(samples) {
         return Ok(String::new());
     }
-    let ctx = state.context_for(model_path)?;
-    let mut ws = ctx
-        .create_state()
-        .map_err(|e| format!("failed to create whisper state: {e}"))?;
+    let (ctx, mut ws) = state.acquire_state(model_path)?;
 
     let mut params = decode_params(n_threads(), language.or(Some("auto")));
     // Bias recognition toward the user's vocabulary (names, jargon).
@@ -194,6 +267,9 @@ pub fn transcribe_until(
     // the captured speech intact, but move it away from the decoder's absolute
     // start boundary so the opening phonemes are not mistaken for noise.
     let padded = with_leading_silence(samples);
+    if let Some(a) = dictation_audio_ctx(&ctx, padded.len()) {
+        params.set_audio_ctx(a);
+    }
     ws.full(params, &padded)
         .map_err(|e| format!("transcription failed: {e}"))?;
 
@@ -233,10 +309,7 @@ pub fn transcribe_segments_until(
         eprintln!("[stt] channel is effectively silent — skipping to avoid hallucination");
         return Ok(Vec::new());
     }
-    let ctx = state.context_for(model_path)?;
-    let mut ws = ctx
-        .create_state()
-        .map_err(|e| format!("failed to create whisper state: {e}"))?;
+    let (_ctx, mut ws) = state.acquire_state(model_path)?;
 
     let mut params = decode_params(n_threads(), language.or(Some("auto")));
     if let Some(p) = initial_prompt {

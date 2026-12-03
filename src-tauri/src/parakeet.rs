@@ -92,7 +92,7 @@ impl ParakeetState {
                                 token.cancel();
                                 return;
                             }
-                            std::thread::sleep(Duration::from_millis(10));
+                            std::thread::sleep(Duration::from_millis(1));
                         }
                     });
                     let r = session.run(samples, &run_options());

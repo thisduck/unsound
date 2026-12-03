@@ -252,11 +252,21 @@ fn decode_at(v: &mut Value, path: &[String]) {
 
 // ---- hosted APIs ---------------------------------------------------------------
 
+/// Shared HTTP client for cloud STT and LLM calls: reuses TLS sessions and
+/// HTTP/2 connections instead of paying a fresh handshake on every take.
+/// Connections idle past 40 s are retired so stale NAT/edge sockets never stall.
 pub(crate) fn http() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|e| e.to_string())
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(300))
+                .pool_idle_timeout(Duration::from_secs(40))
+                .tcp_nodelay(true)
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .clone()
 }
 
 /// OpenAI chat completions (or a compatible server), trying the strongest
