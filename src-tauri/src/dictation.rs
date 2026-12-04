@@ -35,15 +35,21 @@ const DETECT_RETRY_MS: u64 = 1000;
 /// A 30 ms frame counts as voiced above this RMS (mic noise sits well below).
 const VOICED_FRAME: usize = 480;
 const VOICED_RMS: f32 = 0.01;
+/// A frame only counts toward a cuttable pause when its AC RMS sits below this
+/// threshold (~-47 dBFS): well above steady laptop room tone (~0.0012–0.0027),
+/// but below soft unstressed words ("what", "the", "to" ~0.006–0.009) so we
+/// never slice right through a quiet word.
+const PAUSE_QUIET_RMS: f32 = 0.0045;
 const TICK_MS: u64 = 40;
-/// A stretch ends in a pause this long, cut in its middle, so both stretches
-/// keep some silence at the edge. About a sentence break; pauses inside a
-/// sentence run near 200 ms.
-const PAUSE_MS: usize = 300;
-/// A stretch holds at least this much audio for Whisper (which pads short
-/// clips) and shorter for Parakeet (whose cost scales linearly with audio).
-const MIN_STRETCH_SECS: f32 = 3.0;
-const MIN_STRETCH_SECS_LINEAR: f32 = 1.8;
+/// A stretch ends only in a genuine end-of-sentence / thought pause (750 ms),
+/// cut in its middle so both stretches keep ~375 ms of clean silence at the
+/// edge. Natural mid-clause breaths and hesitations run 200–500 ms and must
+/// not split a sentence into disconnected fragments.
+const PAUSE_MS: usize = 750;
+/// Only split genuinely long dictations into background stretches; normal
+/// 1–2 sentence takes transcribe in one pass with full sentence context.
+const MIN_STRETCH_SECS: f32 = 6.0;
+const MIN_STRETCH_SECS_LINEAR: f32 = 5.0;
 /// How often to look for a new pause.
 const CUT_POLL_MS: u64 = 100;
 /// The longest the final pass waits for a stretch still being transcribed.
@@ -231,7 +237,7 @@ impl Stretches {
 }
 
 /// Where the stretch starting at `from` ends: in the middle of the first pause
-/// of `PAUSE_MS` after at least `min_secs` of audio holding speech.
+/// of `PAUSE_MS` of true silence after at least `min_secs` of audio holding speech.
 fn next_cut_min(samples: &[f32], from: usize, min_secs: f32) -> Option<usize> {
     let rate = audio::WHISPER_SAMPLE_RATE as usize;
     let pause_frames = PAUSE_MS * rate / 1000 / VOICED_FRAME;
@@ -239,8 +245,14 @@ fn next_cut_min(samples: &[f32], from: usize, min_secs: f32) -> Option<usize> {
     let mut quiet = 0;
     let mut voiced = false;
     for (i, frame) in samples.get(from..)?.chunks_exact(VOICED_FRAME).enumerate() {
-        if is_voiced(frame) {
+        let rms = frame_ac_rms(frame);
+        if rms >= VOICED_RMS {
             voiced = true;
+            quiet = 0;
+            continue;
+        }
+        if rms >= PAUSE_QUIET_RMS {
+            // Soft speech (e.g. unstressed "what", "the", "to"): not silence.
             quiet = 0;
             continue;
         }
@@ -448,7 +460,11 @@ fn run_live(
             let samples = audio::snapshot_16k(&st.audio);
             // Only this thread moves the cut, so it can't change before `begin`.
             let from = stretches.cut();
-            let min_secs = if engine.batches() { MIN_STRETCH_SECS } else { MIN_STRETCH_SECS_LINEAR };
+            let min_secs = if matches!(engine, asr::Engine::Parakeet(_)) {
+                MIN_STRETCH_SECS_LINEAR
+            } else {
+                MIN_STRETCH_SECS
+            };
             if let Some(end) = next_cut_min(&samples, from, min_secs).filter(|_| stretches.begin().is_some()) {
                 let text = asr::transcribe_text(asr::Caches::of(&st), engine, &samples[from..end], language.as_deref(), prompt);
                 let ok = text.is_ok();
@@ -540,6 +556,19 @@ fn caption_engine(
         }
         asr::Route::Refuse => Err(asr::refusal(&selection.info, language)),
     }
+}
+
+fn frame_ac_rms(frame: &[f32]) -> f32 {
+    let mean = frame.iter().map(|&s| s as f64).sum::<f64>() / frame.len().max(1) as f64;
+    let var = frame
+        .iter()
+        .map(|&s| {
+            let d = s as f64 - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / frame.len().max(1) as f64;
+    var.sqrt() as f32
 }
 
 fn is_voiced(frame: &[f32]) -> bool {
@@ -637,30 +666,41 @@ mod tests {
         vec![0.002; (secs * 16_000.0) as usize]
     }
 
+    fn soft_word(secs: f32) -> Vec<f32> {
+        (0..(secs * 16_000.0) as usize)
+            .map(|i| if i % 2 == 0 { 0.007 } else { -0.007 })
+            .collect()
+    }
+
     #[test]
     fn cuts_inside_the_first_long_pause_after_enough_speech() {
-        // A sentence break before 3 s of audio, then one after 5 s.
-        let take = [speech(2.0), quiet(0.5), speech(2.5), quiet(0.8), speech(2.0)].concat();
-        let cut = next_cut(&take, 0).expect("a pause after 5 s");
-        let pause = (5.0 * 16_000.0) as usize..(5.8 * 16_000.0) as usize;
+        // A long pause before 6 s of audio is skipped; the pause after 7 s cuts cleanly.
+        let take = [speech(3.0), quiet(0.9), speech(3.1), quiet(1.0), speech(2.0)].concat();
+        let cut = next_cut(&take, 0).expect("a pause after 7 s");
+        let pause = (7.0 * 16_000.0) as usize..(8.0 * 16_000.0) as usize;
         assert!(pause.contains(&cut), "cut {cut} outside the pause {pause:?}");
-        // Silence is left on both sides of the cut, so no word is split.
-        assert!(cut - pause.start >= 1_600 && pause.end - cut >= 1_600, "cut {cut} too near an edge");
+        // Generous silence is left on both sides of the cut, so no word is split.
+        assert!(cut - pause.start >= 4_800 && pause.end - cut >= 4_800, "cut {cut} too near an edge");
         // From there, the last two seconds are too short to be a stretch.
         assert_eq!(next_cut(&take, cut), None);
     }
 
     #[test]
     fn does_not_cut_too_early_too_short_or_in_silence() {
-        // A long pause after only 2 s of audio isn't a stretch yet…
-        assert_eq!(next_cut(&[speech(2.0), quiet(1.0)].concat(), 0), None);
-        // …a pause inside a sentence is not a break…
-        assert_eq!(next_cut(&[speech(4.0), quiet(0.2), speech(1.0)].concat(), 0), None);
+        // A long pause after only 3 s of audio isn't a stretch yet…
+        assert_eq!(next_cut(&[speech(3.0), quiet(1.0)].concat(), 0), None);
+        // …a natural mid-sentence breath (450 ms) is not a break…
+        assert_eq!(next_cut(&[speech(7.0), quiet(0.45), speech(2.0)].concat(), 0), None);
+        // …a soft unstressed word ("what", rms 0.007) between two short pauses is never cut through…
+        assert_eq!(
+            next_cut(&[speech(7.0), quiet(0.4), soft_word(0.2), quiet(0.4), speech(2.0)].concat(), 0),
+            None
+        );
         // …and audio with no speech in it is never sent alone.
-        assert_eq!(next_cut(&quiet(6.0), 0), None);
+        assert_eq!(next_cut(&quiet(9.0), 0), None);
         // Pauses before `from` don't count.
-        let take = [speech(4.0), quiet(1.0), speech(1.0)].concat();
-        assert_eq!(next_cut(&take, 70_000), None);
+        let take = [speech(7.0), quiet(1.0), speech(1.0)].concat();
+        assert_eq!(next_cut(&take, 120_000), None);
     }
 
     #[test]

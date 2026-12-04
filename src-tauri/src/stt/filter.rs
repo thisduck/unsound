@@ -238,10 +238,68 @@ pub fn collapse_repetitions(text: &str) -> String {
     out
 }
 
+/// Remove speech-to-text pause ellipses (`...` / `…`): strip leading and
+/// trailing ellipses, and turn mid-utterance pause ellipses into a comma so
+/// pauses never render as `...` or `…`. Leaves two-dot ranges (`..`) alone.
+fn strip_pause_ellipses(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let is_ellipsis = if c == '…' {
+            true
+        } else if c == '.' {
+            let mut dots = 1usize;
+            while chars.peek().is_some_and(|&(_, nc)| nc == '.') {
+                chars.next();
+                dots += 1;
+            }
+            if dots >= 3 {
+                true
+            } else {
+                for _ in 0..dots {
+                    out.push('.');
+                }
+                false
+            }
+        } else {
+            out.push(c);
+            false
+        };
+        if !is_ellipsis {
+            continue;
+        }
+        // Check whether real text exists both before and after this ellipsis.
+        let has_before = out.chars().any(|ch| ch.is_alphanumeric());
+        let rest_start = chars.peek().map_or(text.len(), |&(ni, _)| ni);
+        let rest = &text[rest_start..];
+        let has_after = rest.chars().any(|ch| ch.is_alphanumeric());
+        if has_before && has_after {
+            // Trim trailing spaces before inserting a comma; avoid doubling punctuation.
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            if !out.ends_with([',', '.', '?', '!', ':', ';', '-', '—']) {
+                out.push(',');
+            }
+            // Ensure a single space separates the comma from the next word.
+            if !rest.starts_with(char::is_whitespace) {
+                out.push(' ');
+            }
+        } else if !has_before {
+            // Skip spaces right after a leading ellipsis ("... and then").
+            while chars.peek().is_some_and(|&(_, nc)| nc.is_whitespace()) {
+                chars.next();
+            }
+        }
+        let _ = i;
+    }
+    out
+}
+
 /// Clean one Whisper segment. Returns an empty string for a segment that is
 /// a silence hallucination or a decoder loop.
 pub fn sanitize_segment(text: &str, no_speech_probability: f32) -> String {
-    let cleaned = strip_tags(text);
+    let cleaned = strip_pause_ellipses(&strip_tags(text));
     let words = words(&cleaned);
     if words.is_empty() {
         return cleaned.chars().filter(|c| c.is_whitespace()).collect();
@@ -349,6 +407,27 @@ mod tests {
     fn drops_thank_you_only_when_model_detects_no_speech() {
         assert_eq!(sanitize_segment("Thank you.", 0.9), "");
         assert_eq!(sanitize_segment("Thank you.", 0.1), "Thank you.");
+    }
+
+    #[test]
+    fn strips_pause_ellipses_without_breaking_ranges() {
+        assert_eq!(
+            sanitize_unscored("I mean... I'm not sure."),
+            "I mean, I'm not sure."
+        );
+        assert_eq!(
+            sanitize_unscored("And it impacts… What did it change?"),
+            "And it impacts, What did it change?"
+        );
+        assert_eq!(
+            sanitize_unscored("...and then we left..."),
+            "and then we left"
+        );
+        assert_eq!(
+            sanitize_unscored("Why would... I thought..."),
+            "Why would, I thought"
+        );
+        assert_eq!(sanitize_unscored("range 0..10"), "range 0..10");
     }
 
     #[test]
