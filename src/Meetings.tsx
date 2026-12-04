@@ -490,9 +490,14 @@ export function Meetings({ stt, llm, language, models, onModelsChanged, onActiva
     );
   };
 
+  function dismissRecovery(w: MeetingWork) {
+    localStorage.setItem(`unsound.dismissedRecovery.${w.meetingId}`, w.warning);
+    setWork(current => [...current]);
+  }
+
   const alerts = (
     <>
-      {work.filter((w) => !w.recording && (w.state === "paused" || w.state === "error" || (w.state === "complete" && w.warning))).map((w) => (
+      {work.filter((w) => !w.recording && (w.state === "paused" || w.state === "error" || (w.state === "complete" && w.warning && localStorage.getItem(`unsound.dismissedRecovery.${w.meetingId}`) !== w.warning))).map((w) => (
         <div key={w.meetingId} data-meeting-id={w.meetingId} className={"alert " + (w.state === "complete" ? "warn" : "danger")} role={w.state === "error" ? "alert" : "status"}>
           <Icon name="alert" />
           <div className="alert-body">
@@ -508,6 +513,7 @@ export function Meetings({ stt, llm, language, models, onModelsChanged, onActiva
           </div>
           <div className="alert-actions">
             <button className="btn btn-quiet btn-sm" onClick={() => openMeeting(w.meetingId)}>Open</button>
+            {w.state === "complete" && <button className="btn btn-quiet btn-sm" onClick={() => dismissRecovery(w)}>Dismiss</button>}
             {(w.state === "paused" || w.state === "error") && <button className="btn btn-secondary btn-sm" onClick={() => retryWork(w.meetingId)}>Try again</button>}
           </div>
         </div>

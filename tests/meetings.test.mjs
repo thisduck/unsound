@@ -132,6 +132,24 @@ async function mount(t) {
   };
 }
 
+test("dismissed recovery stays hidden after reopening Meetings", async (t) => {
+  const storage = new Map();
+  t.mock.method(localStorage, "getItem", key => storage.get(key) ?? null);
+  t.mock.method(localStorage, "setItem", (key, value) => storage.set(key, value));
+  const row = { meetingId: "recovered", state: "complete", warning: "Microphone disconnected" };
+  async function showRecovery() {
+    const h = await mount(t);
+    h.rows.set(row.meetingId, row);
+    await act(async () => h.poll());
+    return h;
+  }
+  const first = await showRecovery();
+  const dismiss = first.view("ListView").parent.parent.findAllByType("button").find(b => b.children.includes("Dismiss"));
+  await act(async () => dismiss.props.onClick());
+  const reopened = await showRecovery();
+  assert.equal(reopened.view("ListView").parent.parent.findAllByType("button").some(b => b.children.includes("Dismiss")), false);
+});
+
 for (const start of ["button", "meetingToggle", "meetingStartRequest"]) {
   test(`a new meeting starts via ${start} while previous notes generate`, async (t) => {
     const h = await mount(t);
