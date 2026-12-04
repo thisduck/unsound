@@ -528,6 +528,88 @@ pub fn snapshot_16k(state: &AudioState) -> Vec<f32> {
     rec.resampled_16k.clone()
 }
 
+/// Minimum time to keep the mic open after a non-cancelled dictation stop so
+/// CoreAudio's in-flight hardware/HAL buffer and the user's release syllable
+/// arrive before the callback stops.
+const STOP_TAIL_MIN: std::time::Duration = std::time::Duration::from_millis(180);
+/// Maximum trailing window when speech is still active as the user lifts the key.
+const STOP_TAIL_MAX: std::time::Duration = std::time::Duration::from_millis(450);
+const STOP_TAIL_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+const STOP_TAIL_WINDOW_MS: usize = 100;
+/// AC RMS threshold above steady laptop room tone (~0.0012–0.0027) so trailing
+/// silence stops at `STOP_TAIL_MIN` while active final words extend smoothly.
+const STOP_TAIL_VOICE_RMS: f32 = 0.006;
+
+/// Briefly keep the microphone open after a non-cancelled dictation stop so
+/// CoreAudio's in-flight buffer and any final syllable spoken as the user lifts
+/// their thumb arrive before `stop_recording` / `tap_end` drains the buffer.
+pub fn wait_for_trailing_audio(state: &AudioState) {
+    wait_for_trailing_audio_with(state, STOP_TAIL_MIN, STOP_TAIL_MAX, STOP_TAIL_POLL);
+}
+
+fn trailing_audio_snapshot(state: &AudioState) -> Option<(usize, f32)> {
+    let active = state.active.lock().unwrap();
+    let rec = active.as_ref()?;
+    let raw = rec.buffer.lock().unwrap();
+    let total = rec.base + raw.len();
+    let window = (rec.sample_rate as usize * STOP_TAIL_WINDOW_MS / 1000)
+        * rec.channels.max(1) as usize;
+    let slice = if window == 0 || raw.is_empty() {
+        &[][..]
+    } else {
+        let start = raw.len().saturating_sub(window);
+        &raw[start..]
+    };
+    let rms = if slice.is_empty() {
+        0.0
+    } else {
+        let mean = slice.iter().map(|&s| s as f64).sum::<f64>() / slice.len() as f64;
+        let var = slice
+            .iter()
+            .map(|&s| {
+                let d = s as f64 - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / slice.len() as f64;
+        var.sqrt() as f32
+    };
+    Some((total, rms))
+}
+
+fn wait_for_trailing_audio_with(
+    state: &AudioState,
+    min_tail: std::time::Duration,
+    max_tail: std::time::Duration,
+    poll: std::time::Duration,
+) {
+    let Some((start_len, _)) = trailing_audio_snapshot(state) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    loop {
+        if state.capture_error.lock().unwrap().is_some() {
+            return;
+        }
+        let elapsed = started.elapsed();
+        let Some((len, rms)) = trailing_audio_snapshot(state) else {
+            return;
+        };
+        if elapsed >= max_tail {
+            return;
+        }
+        if elapsed >= min_tail && (len == start_len || rms < STOP_TAIL_VOICE_RMS) {
+            return;
+        }
+        let remaining = if elapsed < min_tail {
+            (min_tail - elapsed).min(poll)
+        } else {
+            (max_tail - elapsed).min(poll)
+        };
+        std::thread::sleep(remaining);
+    }
+}
+
 pub fn stop_recording(state: &AudioState) -> Result<RecordingResult, String> {
     let mut rec = {
         let mut active = state.active.lock().unwrap();
@@ -707,6 +789,75 @@ mod reliability_tests {
         assert_eq!(owner(&state), Some(Owner::Dictation));
         assert_eq!(stop_recording(&state).unwrap().sample_count, 800);
         assert_eq!(*state.last_recording.lock().unwrap(), vec![0.5; 800]);
+    }
+
+    #[test]
+    fn trailing_audio_wait_stops_at_min_when_quiet_and_extends_while_speaking() {
+        use std::time::{Duration, Instant};
+
+        // Case 1: trailing audio is quiet -> stops right around min_tail.
+        let state = Arc::new(AudioState::default());
+        let buffer = disconnected(&state);
+        state.active.lock().unwrap().as_mut().unwrap().owner = Owner::Dictation;
+        let stop_feed = Arc::new(AtomicBool::new(false));
+        let (b, sf) = (buffer.clone(), stop_feed.clone());
+        let feeder = std::thread::spawn(move || {
+            while !sf.load(Ordering::Relaxed) {
+                b.lock().unwrap().extend([0.001; 400]); // room noise
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let t0 = Instant::now();
+        wait_for_trailing_audio_with(
+            &state,
+            Duration::from_millis(40),
+            Duration::from_millis(200),
+            Duration::from_millis(10),
+        );
+        let quiet_elapsed = t0.elapsed();
+        stop_feed.store(true, Ordering::Relaxed);
+        feeder.join().unwrap();
+        assert!(
+            quiet_elapsed >= Duration::from_millis(35) && quiet_elapsed < Duration::from_millis(120),
+            "quiet stop should finish near min_tail, took {quiet_elapsed:?}"
+        );
+
+        // Case 2: active speech continues past min_tail, then goes quiet -> captures
+        // the trailing speech and exits before max_tail.
+        let state2 = Arc::new(AudioState::default());
+        let buffer2 = disconnected(&state2);
+        state2.active.lock().unwrap().as_mut().unwrap().owner = Owner::Dictation;
+        let stop_feed2 = Arc::new(AtomicBool::new(false));
+        let (b2, sf2) = (buffer2.clone(), stop_feed2.clone());
+        let feeder2 = std::thread::spawn(move || {
+            let start = Instant::now();
+            while !sf2.load(Ordering::Relaxed) {
+                if start.elapsed() < Duration::from_millis(90) {
+                    // Alternating +/-0.1 speech-level energy.
+                    let chunk: Vec<f32> = (0..400).map(|i| if i % 2 == 0 { 0.1 } else { -0.1 }).collect();
+                    b2.lock().unwrap().extend(chunk);
+                } else {
+                    b2.lock().unwrap().extend([0.001; 400]);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let t1 = Instant::now();
+        wait_for_trailing_audio_with(
+            &state2,
+            Duration::from_millis(40),
+            Duration::from_millis(350),
+            Duration::from_millis(10),
+        );
+        let speech_elapsed = t1.elapsed();
+        stop_feed2.store(true, Ordering::Relaxed);
+        feeder2.join().unwrap();
+        assert!(
+            speech_elapsed >= Duration::from_millis(90) && speech_elapsed < Duration::from_millis(300),
+            "active speech should extend past min_tail and stop once quiet, took {speech_elapsed:?}"
+        );
+        let res = stop_recording(&state2).unwrap();
+        assert!(res.sample_count > 3_200, "trailing speech samples must be retained");
     }
 }
 

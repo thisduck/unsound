@@ -171,6 +171,12 @@ async fn stop_recording(app: AppHandle, recording_id: Option<String>) -> Result<
         // Retire this take's preview immediately. It never joins inference or
         // touches the live worker of a later take during queued transcription.
         let live = dictation::finish(&app);
+        // Keep the mic open briefly on non-cancelled stops so CoreAudio's
+        // in-flight buffer and any trailing syllables as the user lifts their
+        // thumb are captured before draining.
+        if recording_id.is_some() {
+            audio::wait_for_trailing_audio(&state.audio);
+        }
         let result = stop_dictation_recording(&app, &state);
         let samples = recording_id.as_ref().filter(|_| result.is_ok())
             .map(|_| state.audio.last_recording.lock().unwrap().clone());
@@ -1413,6 +1419,7 @@ fn command_up(app: &AppHandle) {
     std::thread::spawn(move || {
         let _work = work;
         let st = app.state::<AppState>();
+        audio::wait_for_trailing_audio(&st.audio);
         if audio::stop_recording(&st.audio).is_err() {
             return;
         }
