@@ -190,7 +190,10 @@ test("overlapping summaries keep progress and completion attached to their meeti
   assert.equal(h.view("DetailView").props.summarizing, true);
   await h.emit("meetingSummaryToken", { meetingId: first, chunk: "late old event" });
   assert.equal(h.view("DetailView").props.liveSummary, "second notes");
+  await h.emit("meetingSummaryToken", { meetingId: second, chunk: "\nAnother point" });
+  assert.equal(h.view("DetailView").props.liveSummary, "second notes\nAnother point");
   await h.finishSummary(second);
+  assert.equal(h.view("DetailView").props.liveSummary, null);
   assert.equal(h.view("DetailView").props.summarizing, false);
   assert.equal(h.view("DetailView").props.meeting.summary, `Notes for ${second}`);
 });

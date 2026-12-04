@@ -142,6 +142,20 @@ pub fn ensure_chunks(
         .collect();
     let planned = plan(&meeting.segments);
     let mut out = Vec::new();
+    let mut accept_chunk = |chunk: Chunk| {
+        if upto_ms.is_none() {
+            let mut preview = String::new();
+            for fact in notes_quality::decode(&chunk.facts).facts {
+                preview.push_str(&format!("- {}\n", apply_names(&fact.text, &meeting.speaker_names)));
+            }
+            if !preview.is_empty() {
+                let _ = app.emit("meeting-summary-token", serde_json::json!({
+                    "meetingId": meeting_id, "chunk": preview
+                }));
+            }
+        }
+        out.push(chunk);
+    };
     for (idx, segs) in &planned {
         let (start, end) = (idx * CHUNK_MS, (idx + 1) * CHUNK_MS);
         if upto_ms.is_some_and(|upto| end + SETTLE_MS > upto) {
@@ -150,7 +164,7 @@ pub fn ensure_chunks(
         let text = chunk_text(segs);
         let sig = signature(model, &text);
         if let Some(c) = cached.get(idx).filter(|c| c.signature == sig) {
-            out.push(c.clone());
+            accept_chunk(c.clone());
             continue;
         }
         let facts = {
@@ -160,7 +174,7 @@ pub fn ensure_chunks(
                 .into_iter()
                 .find(|c| c.idx == *idx && c.signature == sig);
             if let Some(c) = fresh {
-                out.push(c);
+                accept_chunk(c);
                 continue;
             }
             extract(app, model, segs)?
@@ -177,7 +191,7 @@ pub fn ensure_chunks(
             "meeting-notes-progress",
             serde_json::json!({ "meetingId": meeting_id, "throughMs": end }),
         );
-        out.push(chunk);
+        accept_chunk(chunk);
     }
     // Stretches that no longer exist (e.g. transcript edited away).
     if upto_ms.is_none() {
@@ -281,7 +295,6 @@ pub fn summarize_with_template(
     // Publish only after all references have been checked; incomplete JSON or
     // invalid model evidence must never replace previously saved notes.
     store::save_generated_notes(&db,meeting_id,&summary,&items,Some(meeting.content_revision))?;
-    let _=app.emit("meeting-summary-token",serde_json::json!({ "meetingId": meeting_id, "chunk": &summary }));
 
     if meeting.title.trim().is_empty() {
         let messages = [

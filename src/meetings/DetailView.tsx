@@ -424,7 +424,7 @@ export function DetailView(p: Props) {
           </>
         ) : (
           <div className="summary-prose">
-            {/* The tab already says "Summary"; drop the model's own heading. */}
+            {p.summarizing && <p className="summary-busy" role="status"><Spinner /> Preparing the final summary…</p>}
             <Markdown text={summaryText.replace(/^\s*#{1,6}\s*summary\s*\n/i, "")} onTime={jump} />
             {p.summarizing && <span className="caret" />}
           </div>
