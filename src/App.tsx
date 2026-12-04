@@ -289,9 +289,11 @@ export default function App() {
     try {
       const text = await api.transcribe(model.id, language || undefined);
       setTranscript(text);
-      upsertTake({ raw: text, sttModel: model.name, lang: language });
+      if (text.trim()) {
+        upsertTake({ raw: text, sttModel: model.name, lang: language });
+      }
       changePhase("idle");
-      setStatus("Transcript ready");
+      setStatus(text.trim() ? "Transcript ready" : "No speech detected");
       return text;
     } catch (e) {
       setError(String(e));
@@ -457,7 +459,9 @@ export default function App() {
           setStatus(`Transcribing with ${model.name}…`);
         }
         const text = await api.transcribe(model.id, take.language || undefined, false, take.id);
-        upsertTake({ raw: text, sttModel: model.name, lang: take.language }, take.id, take.at);
+        if (text.trim()) {
+          upsertTake({ raw: text, sttModel: model.name, lang: take.language }, take.id, take.at);
+        }
         if (current()) setTranscript(text);
         let refined: string | null = null;
         if (text && take.llm) {

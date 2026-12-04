@@ -269,7 +269,10 @@ fn stream_chat(
 /// code (None: the model detects it); `prompt` biases it toward the user's
 /// vocabulary. Silence is never sent: Whisper invents text for it.
 pub fn transcribe(m: &SpeechModel, samples: &[f32], language: Option<&str>, prompt: Option<&str>) -> Result<String, String> {
-    if samples.len() < 1600 || crate::stt::is_effectively_silent(samples) {
+    if samples.len() < 1600
+        || crate::stt::is_effectively_silent(samples)
+        || !crate::audio_prep::has_speech_energy(samples)
+    {
         return Ok(String::new());
     }
     let (p, key) = key_for(m.provider)?;
@@ -387,8 +390,12 @@ mod tests {
     #[test]
     fn silence_is_not_sent() {
         // No key is saved in tests, so reaching the provider would fail.
+        let room_noise: Vec<f32> = (0..32_000)
+            .map(|i| 0.0025 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 16_000.0).sin())
+            .collect();
         for m in SPEECH_MODELS {
             assert_eq!(transcribe(m, &[0.0; 32_000], None, None).unwrap(), "");
+            assert_eq!(transcribe(m, &room_noise, None, None).unwrap(), "");
         }
     }
 

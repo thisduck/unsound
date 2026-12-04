@@ -248,7 +248,7 @@ async fn transcribe(
         let tail = &samples[cut..];
         let rate = audio::WHISPER_SAMPLE_RATE as f32;
         eprintln!("[dictation] {:.1} s heard while recording; transcribing the last {:.1} s", cut as f32 / rate, tail.len() as f32 / rate);
-        let rest = if tail.len() < 1600 || stt::is_effectively_silent(tail) {
+        let rest = if tail.len() < 1600 || !dictation::has_speech(&worker_app, tail) {
             String::new()
         } else {
             transcribe_take(&worker_app, &model_id, language.as_deref(), tail, initial_prompt.as_deref())?
@@ -279,6 +279,9 @@ fn transcribe_take(
     samples: &[f32],
     initial_prompt: Option<&str>,
 ) -> Result<String, String> {
+    if samples.len() >= 1600 && !dictation::has_speech(app, samples) {
+        return Ok(String::new());
+    }
     // Hosted models hear every language, so nothing is routed or detected.
     if let Some(m) = cloud::find_speech(models::migrate_id(model_id)) {
         return cloud::transcribe(m, samples, language, initial_prompt);

@@ -12,9 +12,10 @@
 //!    the last pause is left to transcribe (see `Stretches`).
 //! Cleanup still happens once at stop.
 
-use crate::{asr, audio, llm, settings, stt, AppState};
+use crate::{asr, audio, llm, models, settings, stt, AppState};
+use sherpa_rs::silero_vad::{SileroVad, SileroVadConfig};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -495,7 +496,7 @@ fn run_live(
         // Only the audio after the last stretch is new; the rest is settled.
         let (cut, heard) = stretches.as_ref().map_or((0, String::new()), |s| (s.cut(), s.text()));
         let tail = samples.get(cut..).unwrap_or_default();
-        if tail.len() < 1600 {
+        if tail.len() < 1600 || !crate::audio_prep::has_speech_energy(tail) {
             continue;
         }
         // Abandoned when the take ends, so the final pass never waits on it.
@@ -549,6 +550,56 @@ fn is_voiced(frame: &[f32]) -> bool {
 fn voiced_secs(samples: &[f32]) -> f32 {
     let voiced = samples.chunks_exact(VOICED_FRAME).filter(|f| is_voiced(f)).count();
     (voiced * VOICED_FRAME) as f32 / audio::WHISPER_SAMPLE_RATE as f32
+}
+
+/// Check whether a dictation recording actually contains speech before sending
+/// it to local Whisper / Cohere / Qwen3-ASR or a cloud speech API.
+///
+/// Combines a sub-millisecond speech-band energy check with dictation-tuned
+/// Silero VAD (when downloaded) so room tone, fan hum, and keyboard/desk clicks
+/// never turn into `"Thank you."` / `"You"` hallucinations, while short spoken
+/// words (`"Hi"`, `"No"`, `"Thank you"`) still pass cleanly.
+pub fn has_speech(app: &AppHandle, samples: &[f32]) -> bool {
+    let vad_path = models::downloaded_model_path(app, "vad-silero").ok();
+    has_speech_with_vad(samples, vad_path.as_deref())
+}
+
+pub fn has_speech_with_vad(samples: &[f32], vad_path: Option<&Path>) -> bool {
+    if samples.len() < 1600
+        || stt::is_effectively_silent(samples)
+        || !crate::audio_prep::has_speech_energy(samples)
+    {
+        return false;
+    }
+    let Some(path) = vad_path else {
+        return true;
+    };
+    let config = SileroVadConfig {
+        model: path.to_string_lossy().to_string(),
+        min_silence_duration: 0.3,
+        // Dictation clips can be single short words ("Hi", "No", "Yes").
+        min_speech_duration: 0.08,
+        max_speech_duration: 30.0,
+        threshold: 0.35,
+        sample_rate: audio::WHISPER_SAMPLE_RATE,
+        window_size: 512,
+        provider: None,
+        num_threads: Some(1),
+        debug: false,
+    };
+    let Ok(mut vad) = SileroVad::new(config, 30.0) else {
+        return true;
+    };
+    let mut norm = crate::audio_prep::StreamNormalizer::new();
+    const CHUNK: usize = audio::WHISPER_SAMPLE_RATE as usize / 4; // 250 ms
+    for chunk in samples.chunks(CHUNK) {
+        vad.accept_waveform(norm.process(chunk));
+        if !vad.is_empty() {
+            return true;
+        }
+    }
+    vad.flush();
+    !vad.is_empty()
 }
 
 #[cfg(test)]
@@ -667,5 +718,56 @@ mod tests {
         // Next stretch receives the previous cleaned text as its prior draft.
         assert_eq!(slot.begin(), Some(Some("First part.".into())));
         slot.cancel_or_fail();
+    }
+
+    #[test]
+    fn has_speech_with_vad_rejects_silence_and_room_noise_and_passes_short_words() {
+        let room_noise: Vec<f32> = (0..32_000)
+            .map(|i| 0.0025 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        assert!(!has_speech_with_vad(&[0.0; 32_000], None));
+        assert!(!has_speech_with_vad(&room_noise, None));
+
+        // Without VAD, sustained speech-band energy passes.
+        let tone: Vec<f32> = (0..16_000)
+            .map(|i| 0.02 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        assert!(has_speech_with_vad(&tone, None));
+
+        // With Silero VAD on disk, non-speech noise (even loud periodic tones)
+        // is rejected while real short spoken words pass.
+        if let Some(home) = std::env::var_os("HOME") {
+            let vad = PathBuf::from(home)
+                .join("Library/Application Support/com.unsound.app/models/silero_vad.onnx");
+            if vad.exists() {
+                assert!(!has_speech_with_vad(&room_noise, Some(&vad)));
+                assert!(!has_speech_with_vad(&tone, Some(&vad)));
+
+                #[cfg(target_os = "macos")]
+                {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let aiff = tmp.path().join("w.aiff");
+                    let wav = tmp.path().join("w.wav");
+                    let ok = std::process::Command::new("say")
+                        .args(["-o", aiff.to_str().unwrap(), "Thank you."])
+                        .status()
+                        .is_ok_and(|s| s.success())
+                        && std::process::Command::new("afconvert")
+                            .args([
+                                "-f", "WAVE", "-d", "LEI16@16000", "-c", "1",
+                                aiff.to_str().unwrap(),
+                                wav.to_str().unwrap(),
+                            ])
+                            .status()
+                            .is_ok_and(|s| s.success());
+                    if ok {
+                        let spoken = crate::audiofile::decode_to_samples(&wav).unwrap();
+                        assert!(has_speech_with_vad(&spoken, Some(&vad)));
+                        let quiet_spoken: Vec<f32> = spoken.iter().map(|&x| x * 0.08).collect();
+                        assert!(has_speech_with_vad(&quiet_spoken, Some(&vad)));
+                    }
+                }
+            }
+        }
     }
 }

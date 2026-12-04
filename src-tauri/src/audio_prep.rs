@@ -15,6 +15,12 @@ const TARGET_RMS: f32 = 0.10;
 const NOISE_FLOOR_RMS: f32 = 0.003;
 /// Minimum peak amplitude before applying gain (~-42 dBFS).
 const NOISE_FLOOR_PEAK: f32 = 0.008;
+/// Speech-band (post-80 Hz HPF) frame thresholds for fast dictation silence gating.
+/// Steady laptop room tone sits around -58..-52 dBFS (rms 0.0012..0.0026); even
+/// soft spoken words produce >= 60 ms (3 x 20 ms frames) above -48 dBFS.
+const SPEECH_ENERGY_RMS: f32 = 0.004;
+const SPEECH_ENERGY_PEAK: f32 = 0.01;
+const MIN_SPEECH_ENERGY_FRAMES: usize = 3;
 /// Maximum boost factor (+18 dB).
 const MAX_GAIN: f32 = 8.0;
 /// Soft limiter knee start; samples above this smoothly compress below 0.98.
@@ -122,6 +128,37 @@ pub fn condition_speech(samples: &[f32]) -> Vec<f32> {
         *s = soft_limit(*s * gain);
     }
     filtered
+}
+
+/// Fast speech-band energy check for dictation silence gating (16 kHz mono).
+/// Strips DC offset and <80 Hz fan/desk rumble, then requires at least 60 ms
+/// (3 x 20 ms frames) above room-noise levels so steady hiss and isolated
+/// key-press clicks do not reach ASR.
+pub fn has_speech_energy(samples: &[f32]) -> bool {
+    const FRAME: usize = 320; // 20 ms at 16 kHz
+    if samples.len() < FRAME * MIN_SPEECH_ENERGY_FRAMES {
+        return false;
+    }
+    let mean = (samples.iter().map(|&s| s as f64).sum::<f64>() / samples.len() as f64) as f32;
+    let mut hp = HighPass80Hz::new();
+    let mut active_frames = 0usize;
+    for chunk in samples.chunks_exact(FRAME) {
+        let mut energy = 0.0f64;
+        let mut peak = 0.0f32;
+        for &raw in chunk {
+            let y = hp.step(raw - mean);
+            peak = peak.max(y.abs());
+            energy += (y as f64) * (y as f64);
+        }
+        let rms = (energy / FRAME as f64).sqrt() as f32;
+        if rms >= SPEECH_ENERGY_RMS && peak >= SPEECH_ENERGY_PEAK {
+            active_frames += 1;
+            if active_frames >= MIN_SPEECH_ENERGY_FRAMES {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Stateful per-channel automatic gain normalizer for live VAD feeding.
@@ -304,5 +341,29 @@ mod tests {
             speech_ratio > 0.96,
             "440 Hz speech band should be preserved, got ratio {speech_ratio:.3}"
         );
+    }
+
+    #[test]
+    fn speech_energy_rejects_room_noise_rumble_and_clicks_but_passes_quiet_speech() {
+        // Steady room tone (~-55 dBFS).
+        let room_noise = sine(16_000, 0.0025);
+        assert!(!has_speech_energy(&room_noise));
+
+        // Room tone with a sharp 15 ms key-press click (only 1-2 frames).
+        let mut with_click = room_noise.clone();
+        for s in &mut with_click[4_000..4_240] {
+            *s = 0.06;
+        }
+        assert!(!has_speech_energy(&with_click));
+
+        // 30 Hz laptop fan / desk vibration (~-37 dBFS — would trigger without HPF).
+        let rumble: Vec<f32> = (0..16_000)
+            .map(|i| 0.02 * (2.0 * std::f32::consts::PI * 30.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        assert!(!has_speech_energy(&rumble));
+
+        // Quiet short speech (~-41 dBFS, 120 ms).
+        let quiet_word = sine(1_920, 0.012);
+        assert!(has_speech_energy(&quiet_word));
     }
 }
