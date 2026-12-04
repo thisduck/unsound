@@ -1684,6 +1684,23 @@ fn cancel_shortcut_capture() {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .menu(|app| {
+            use tauri::menu::{Menu, MenuItem};
+            let menu = Menu::default(app)?;
+            // The first submenu in the standard macOS menu is the application menu.
+            if let Some(application) = menu.items()?.first().and_then(|item| item.as_submenu()) {
+                let check = MenuItem::with_id(app, "app-check-updates", "Check for Updates…", true, None::<&str>)?;
+                application.insert(&check, 1)?;
+            }
+            Ok(menu)
+        })
+        .on_menu_event(|app, event| {
+            if event.id().as_ref() == "app-check-updates" {
+                tray::open_update_center(app);
+            }
+        });
     #[cfg(feature = "automation")]
     let builder = builder.plugin(tauri_plugin_automation::init())
         .manage(meeting_fixture::Fixtures::default());

@@ -76,16 +76,23 @@ pub fn init(app: &AppHandle) -> Result<(), tauri::Error> {
     Ok(())
 }
 
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+pub fn open_update_center(app: &AppHandle) {
+    show_main_window(app);
+    let _ = app.emit("check-for-updates", ());
+}
+
 fn on_menu_event(app: &AppHandle, id: &str) {
     match id {
-        "open" | "check-updates" => {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
-            if id == "check-updates" { let _ = app.emit("check-for-updates", ()); }
-        }
+        "open" => show_main_window(app),
+        "check-updates" => open_update_center(app),
         "paste-last" => {
             let text = app
                 .state::<crate::AppState>()
