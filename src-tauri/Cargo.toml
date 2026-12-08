@@ -1,6 +1,6 @@
 [package]
 name = "unsound"
-version = "0.16.3"
+version = "0.16.4"
 description = "Local dictation and cleanup - offline whisper + LLM"
 authors = ["you"]
 edition = "2021"
