@@ -12,6 +12,7 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -195,8 +196,26 @@ fn combo_string(mods: &BTreeSet<&'static str>, key: Option<&str>) -> String {
     parts.join("+")
 }
 
+/// When a shortcut last asked the frontend to start a take, so the native
+/// press → `start_recording` delay (the hidden webview's wake time) is logged.
+static TAKE_SHORTCUT_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub fn mark_take_shortcut() {
+    *TAKE_SHORTCUT_AT.lock().unwrap() = Some(Instant::now());
+}
+
+/// Time since the shortcut that started this take, consuming the mark; `None`
+/// for takes started otherwise. A mark no take used ages out.
+pub fn take_shortcut_age() -> Option<Duration> {
+    let age = TAKE_SHORTCUT_AT.lock().unwrap().take()?.elapsed();
+    (age < Duration::from_secs(60)).then_some(age)
+}
+
 fn emit(event: &str, payload: Option<CaptureUpdate>) {
     eprintln!("[hotkeys] emit {event}");
+    if matches!(event, "hotkey-toggle" | "ptt-down") {
+        mark_take_shortcut();
+    }
     if let Some(app) = APP.get() {
         match payload {
             Some(p) => {

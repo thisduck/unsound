@@ -138,6 +138,9 @@ fn add_custom_model(
 /// the take taps the meeting's recording (and is kept out of its transcript).
 #[tauri::command]
 fn start_recording(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    if let Some(waited) = hotkeys::take_shortcut_age() {
+        eprintln!("[dictation] shortcut to start_recording: {} ms", waited.as_millis());
+    }
     let _permit = updates::capture_permit()?;
     if audio::owner(&state.audio) == Some(audio::Owner::Meeting) {
         let (tap, start) = audio::tap_begin(&state.audio)?;
@@ -166,6 +169,8 @@ fn set_microphone(app: AppHandle, device: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn stop_recording(app: AppHandle, recording_id: Option<String>) -> Result<RecordingResult, String> {
+    // A hands-free stop press marks too; it must not time the next take.
+    hotkeys::take_shortcut_age();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         // Retire this take's preview immediately. It never joins inference or
@@ -1633,6 +1638,9 @@ fn create_overlay(app: &AppHandle) -> tauri::Result<()> {
     .shadow(false)
     .accept_first_mouse(false)
     .visible_on_all_workspaces(true)
+    // Shown only while dictating: WebKit would otherwise suspend it once it
+    // has been hidden a few minutes, delaying the next take's indicator.
+    .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
     .build()?;
     // Purely an indicator; clicks pass through to whatever is underneath.
     let _ = overlay.set_ignore_cursor_events(true);
@@ -1725,10 +1733,12 @@ pub fn run() {
                     match (mode, event.state()) {
                         (Some(ShortcutMode::HandsFree), ShortcutState::Pressed) => {
                             eprintln!("[shortcut] hands-free pressed");
+                            hotkeys::mark_take_shortcut();
                             let _ = app.emit("hotkey-toggle", ());
                         }
                         (Some(ShortcutMode::PushToTalk), ShortcutState::Pressed) => {
                             eprintln!("[shortcut] ptt pressed");
+                            hotkeys::mark_take_shortcut();
                             let _ = app.emit("ptt-down", ());
                         }
                         (Some(ShortcutMode::PushToTalk), ShortcutState::Released) => {
