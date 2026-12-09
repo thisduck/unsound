@@ -181,3 +181,78 @@ fn real_engines_through_app_paths() {
     parakeet.clear();
     stt.clear();
 }
+
+/// Live meeting previews of one long utterance, replayed every second of
+/// audio: the whole utterance re-decoded each time (engines without word
+/// timings) against `live_agreement` decoding only the unsettled tail.
+///
+///   UNSOUND_PARAKEET_V3=…-v3-Q8_0.gguf UNSOUND_MONOLOGUE=<16 kHz wav> \
+///   cargo test --release --lib engine_tests::live_previews -- --ignored --nocapture
+#[test]
+#[ignore]
+fn live_previews_settle_words_and_decode_less() {
+    use crate::live_agreement::{Agreement, TimedWord};
+    let stt = SttState::default();
+    let parakeet = ParakeetState::default();
+    let caches = Caches { stt: &stt, parakeet: &parakeet };
+    let model = env("UNSOUND_PARAKEET_V3");
+    parakeet.warmup(&model).unwrap();
+    let audio = crate::audiofile::decode_to_samples(&env("UNSOUND_MONOLOGUE")).unwrap();
+    // The live VAD cuts a monologue at 20 s.
+    let audio = &audio[..audio.len().min(20 * 16_000)];
+    let mut engine = asr::Engine::Parakeet(model);
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let (mut full_ms, mut full_max, mut tail_ms, mut tail_max) = (0u128, 0u128, 0u128, 0u128);
+    let (mut full_text, mut tail_text) = (String::new(), String::new());
+    let mut agreement = Agreement::default();
+    let mut decoded = 0usize;
+    for end in (16_000..=audio.len()).step_by(16_000) {
+        let pending = &audio[..end];
+        let t = Instant::now();
+        full_text = asr::transcribe_preview(caches, &mut engine, pending, None, None, stop.clone()).unwrap();
+        let full_took = t.elapsed().as_millis();
+        (full_ms, full_max) = (full_ms + full_took, full_max.max(full_took));
+
+        let t = Instant::now();
+        let skip = agreement.begin(0, 0) as usize;
+        decoded += end - skip;
+        let heard = asr::preview_words(caches, &mut engine, &pending[skip..], stop.clone())
+            .unwrap()
+            .into_iter()
+            .map(|w| TimedWord { start: skip as i64 + w.start_ms * 16, end: skip as i64 + w.end_ms * 16, text: w.text })
+            .collect();
+        tail_text = crate::stt::sanitize_unscored(&agreement.update(heard)).trim().to_string();
+        let took = t.elapsed().as_millis();
+        (tail_ms, tail_max) = (tail_ms + took, tail_max.max(took));
+        println!("{:>2} s  whole {full_took:>3} ms | tail {took:>3} ms from {:>4.1} s", end / 16_000, skip as f32 / 16_000.0);
+    }
+    let previews = audio.len() / 16_000;
+    let whole: usize = (1..=previews).map(|s| s * 16_000).sum();
+    println!("\nwhole utterance each time: {full_ms} ms total, {full_max} ms slowest\n    {full_text}");
+    println!("settled tail only:         {tail_ms} ms total, {tail_max} ms slowest, {:.0}% of the audio decoded\n    {tail_text}",
+        decoded as f32 * 100.0 / whole as f32);
+}
+
+/// Qwen3-ASR names the language it hears when given none: the detector an
+/// auto meeting locks on when no Whisper model is downloaded.
+///
+///   UNSOUND_QWEN3=…/Qwen3-ASR-0.6B-Q8_0.gguf UNSOUND_QWEN3_CLIPS=en:<wav>,de:<wav> \
+///   cargo test --release --lib engine_tests::qwen3 -- --ignored --nocapture
+#[test]
+#[ignore]
+fn qwen3_names_the_language_it_hears() {
+    let parakeet = ParakeetState::default();
+    let model = env("UNSOUND_QWEN3");
+    let clips = std::env::var("UNSOUND_QWEN3_CLIPS").expect("set UNSOUND_QWEN3_CLIPS");
+    for clip in clips.split(',') {
+        let (lang, path) = clip.split_once(':').unwrap();
+        let audio = crate::audiofile::decode_to_samples(std::path::Path::new(path)).unwrap();
+        let out = parakeet.transcribe_with(&model, &audio, None, None, None).unwrap();
+        println!("{lang}: heard {:?}: {}", out.language, out.text);
+        assert_eq!(out.language.as_deref(), Some(lang));
+        // With the language given, it is followed and not reported.
+        let forced = parakeet.transcribe_with(&model, &audio, Some(lang), None, None).unwrap();
+        assert_eq!(forced.language, None);
+    }
+}

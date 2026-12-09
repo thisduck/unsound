@@ -25,6 +25,9 @@ pub struct Word {
 pub struct Output {
     pub text: String,
     pub words: Vec<Word>,
+    /// The language the model detected, when it was given none and names one
+    /// (Qwen3-ASR).
+    pub language: Option<String>,
 }
 
 struct Loaded {
@@ -136,6 +139,7 @@ impl ParakeetState {
                     .map(|w| Word { start_ms: w.t0_ms, end_ms: w.t1_ms, text: w.text })
                     .filter(|w| !w.text.trim().is_empty())
                     .collect(),
+                language: t.language,
             }),
             Err(e) => Err(format!("transcription failed: {e}")),
         }

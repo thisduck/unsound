@@ -6,7 +6,7 @@
 use crate::audio_store::{self, WavWriter};
 use crate::meeting_work;
 use crate::store::{self, Db, Segment};
-use crate::{agent, asr, audio, models, settings, speakers, stt, summary, AppState};
+use crate::{agent, asr, audio, live_agreement, models, settings, speakers, stt, summary, AppState};
 use sherpa_rs::silero_vad::{SileroVad, SileroVadConfig};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -40,6 +40,10 @@ enum Job {
     /// The in-progress utterance, shown tentatively and not persisted.
     Partial {
         samples: Vec<f32>,
+        /// Channel-clock sample of `samples[0]`.
+        start: i64,
+        /// Identifies the utterance (see `live_agreement`).
+        utterance: i64,
         speaker: &'static str,
     },
     /// A request spoken while holding the command key.
@@ -1183,7 +1187,10 @@ fn handle_channel(
         && vad.is_speech()
         && !claimed
     {
-        enqueue_partial(tx, depth, &ch.pending, ch.speaker);
+        let pending_start = (ch.offset + ch.fed) as i64 - ch.pending.len() as i64;
+        // A final clears `pending` and moves `last_enqueued_end`, so the end
+        // of the last final identifies the utterance in progress.
+        enqueue_partial(tx, depth, &ch.pending, pending_start, ch.last_enqueued_end, ch.speaker);
     }
     Ok(())
 }
@@ -1192,6 +1199,8 @@ fn enqueue_partial(
     tx: &mpsc::SyncSender<Job>,
     depth: &AtomicI64,
     samples: &[f32],
+    start: i64,
+    utterance: i64,
     speaker: &'static str,
 ) -> bool {
     if depth
@@ -1200,10 +1209,12 @@ fn enqueue_partial(
     {
         return false;
     }
-    let start = samples.len().saturating_sub(BATCH_MAX_SAMPLES);
+    let skip = samples.len().saturating_sub(BATCH_MAX_SAMPLES);
     if tx
         .try_send(Job::Partial {
-            samples: samples[start..].to_vec(),
+            samples: samples[skip..].to_vec(),
+            start: start + skip as i64,
+            utterance,
             speaker,
         })
         .is_err()
@@ -1242,9 +1253,8 @@ struct Live {
     language: Option<String>,
     /// On auto: detect the language once from the first speech, then lock it
     /// (auto-detect per segment costs Whisper a second encoder pass each time
-    /// and can flip languages on short lines). Always a Whisper model: the
-    /// selected one, or the fallback for a model with only some languages.
-    detect_with: Option<PathBuf>,
+    /// and can flip languages on short lines).
+    detect_with: Option<Detector>,
     detect_buf: Vec<f32>,
     /// A detector existed: an unlocked language means "not sure (yet)".
     could_detect: bool,
@@ -1295,7 +1305,7 @@ fn run_transcribe(
         let warmed = match &engine {
             asr::Engine::Whisper(path) => {
                 if language.is_none() {
-                    detect_with = Some(path.clone());
+                    detect_with = Some(Detector::Whisper(path.clone()));
                 }
                 st.stt.warmup(path)
             }
@@ -1309,7 +1319,11 @@ fn run_transcribe(
         }
         if language.is_none() {
             if let Some(path) = selection.as_ref().and_then(|s| s.detector()) {
-                detect_with = Some(path.to_path_buf());
+                detect_with = Some(Detector::Whisper(path.to_path_buf()));
+            }
+            // No Whisper to detect with: Qwen3-ASR names the language it hears.
+            if let (None, asr::Engine::Qwen3Asr(path)) = (&detect_with, &engine) {
+                detect_with = Some(Detector::Qwen3Asr(path.clone()));
             }
         }
         // The fallback hears the start of an auto meeting (until detection is
@@ -1372,6 +1386,8 @@ fn run_transcribe(
     };
     app.state::<AppState>().meeting.metrics.model_ready(&meeting_id,model_started.elapsed().as_millis() as u64);
     let mut prompt: Option<String> = people.prompt(&db, &meeting_id).map(Into::into);
+    // Live preview state per channel ("me", "them").
+    let mut previews: HashMap<&'static str, live_agreement::Agreement> = HashMap::new();
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -1415,17 +1431,33 @@ fn run_transcribe(
                         );
                     }
                 }
-                Job::Partial { samples, speaker } => {
+                Job::Partial { samples, start, utterance, speaker } => {
                     let text = complete_partial(&depth, || {
                         let engine = pick_engine(&mut engine, &mut fallback, selection.as_ref(), &live)?;
-                        asr::transcribe_preview(
-                            asr::Caches::of(&app.state::<AppState>()),
-                            engine,
-                            &samples,
-                            live.language.as_deref(),
-                            prompt.as_deref(),
-                            cancel.clone(),
-                        )
+                        let st = app.state::<AppState>();
+                        let caches = asr::Caches::of(&st);
+                        if !engine.times_words() {
+                            return asr::transcribe_preview(
+                                caches,
+                                engine,
+                                &samples,
+                                live.language.as_deref(),
+                                prompt.as_deref(),
+                                cancel.clone(),
+                            );
+                        }
+                        let agreement = previews.entry(speaker).or_default();
+                        let skip = ((agreement.begin(utterance, start) - start) as usize).min(samples.len());
+                        let origin = start + skip as i64;
+                        let heard = asr::preview_words(caches, engine, &samples[skip..], cancel.clone())?
+                            .into_iter()
+                            .map(|w| live_agreement::TimedWord {
+                                start: origin + w.start_ms * RATE / 1000,
+                                end: origin + w.end_ms * RATE / 1000,
+                                text: w.text,
+                            })
+                            .collect();
+                        Ok(stt::sanitize_unscored(&agreement.update(heard)).trim().to_string())
                     })?;
                     if !cancel.load(Ordering::Relaxed) {
                         let _ = app.emit("meeting-partial",serde_json::json!({"meetingId":meeting_id,"speaker":speaker,"text":text}));
@@ -1704,8 +1736,18 @@ fn scan_wake(app: &AppHandle, live: &mut Live, text: &str, end_ms: i64) -> Optio
     Some(hit.before)
 }
 
+/// What detects an auto meeting's language.
+enum Detector {
+    /// The selected Whisper model, or the fallback of a model with only some
+    /// languages.
+    Whisper(PathBuf),
+    /// Qwen3-ASR itself, when no Whisper is downloaded. Left on auto for every
+    /// line it can switch language between lines on accented speech.
+    Qwen3Asr(PathBuf),
+}
+
 fn maybe_lock_language(app: &AppHandle, live: &mut Live, batch: &[Piece]) {
-    let Some(path) = live.detect_with.clone() else {
+    let Some(detector) = live.detect_with.as_ref() else {
         return;
     };
     for p in batch {
@@ -1716,7 +1758,14 @@ fn maybe_lock_language(app: &AppHandle, live: &mut Live, batch: &[Piece]) {
         return;
     }
     let st = app.state::<AppState>();
-    match stt::detect_language(&st.stt, &path, &live.detect_buf) {
+    let heard = match detector {
+        Detector::Whisper(path) => stt::detect_language(&st.stt, path, &live.detect_buf),
+        Detector::Qwen3Asr(path) => st
+            .parakeet
+            .transcribe_with(path, &live.detect_buf, None, None, None)
+            .map(|out| out.language),
+    };
+    match heard {
         Ok(Some(lang)) => {
             eprintln!("[meeting] language locked to {lang}");
             live.language = Some(lang);
@@ -2555,18 +2604,20 @@ mod reliability_tests {
         let (tx, rx) = mpsc::sync_channel(4);
         let depth = Arc::new(AtomicI64::new(0));
         let samples = vec![0.25; BATCH_MAX_SAMPLES * 2];
-        assert!(enqueue_partial(&tx, &depth, &samples, "me"));
+        assert!(enqueue_partial(&tx, &depth, &samples, 1_000, 0, "me"));
         let (entered, wait_entered) = mpsc::channel();
         let (resume, wait_resume) = mpsc::channel();
         let worker_depth = depth.clone();
         let worker = std::thread::spawn(move || {
             let Job::Partial {
-                samples: queued, ..
+                samples: queued, start, ..
             } = rx.recv_timeout(Duration::from_secs(1)).unwrap()
             else {
                 panic!("expected partial");
             };
             assert_eq!(queued.len(), BATCH_MAX_SAMPLES);
+            // The newest audio is kept, and its position moves with it.
+            assert_eq!(start, 1_000 + BATCH_MAX_SAMPLES as i64);
             complete_partial(&worker_depth, || {
                 entered.send(()).unwrap();
                 wait_resume.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2576,7 +2627,7 @@ mod reliability_tests {
         wait_entered.recv_timeout(Duration::from_secs(5)).unwrap();
         for _ in 0..120 {
             wav.append(&[0.25; 1600]).unwrap();
-            assert!(!enqueue_partial(&tx, &depth, &samples, "me"));
+            assert!(!enqueue_partial(&tx, &depth, &samples, 0, 0, "me"));
         }
         assert_eq!(depth.load(Ordering::Relaxed), 1);
         assert_eq!(wav.finish().unwrap(), 192_000);
@@ -2589,7 +2640,7 @@ mod reliability_tests {
         let rx = worker.join().unwrap();
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         assert_eq!(depth.load(Ordering::Relaxed), 0);
-        assert!(enqueue_partial(&tx, &depth, &[0.5; 1600], "me"));
+        assert!(enqueue_partial(&tx, &depth, &[0.5; 1600], 0, 0, "me"));
     }
 
     #[test]
@@ -2597,7 +2648,7 @@ mod reliability_tests {
         let (tx, rx) = mpsc::sync_channel(4);
         let depth = AtomicI64::new(0);
         drop(rx);
-        assert!(!enqueue_partial(&tx, &depth, &[0.25; 1600], "me"));
+        assert!(!enqueue_partial(&tx, &depth, &[0.25; 1600], 0, 0, "me"));
         assert_eq!(depth.load(Ordering::Relaxed), 0);
     }
 

@@ -66,6 +66,12 @@ impl Engine {
     pub fn batches(&self) -> bool {
         matches!(self, Engine::Whisper(_))
     }
+
+    /// Whether `preview_words` can time this engine's words, so live previews
+    /// can settle words and decode only the audio after them.
+    pub fn times_words(&self) -> bool {
+        matches!(self, Engine::Parakeet(_))
+    }
 }
 
 /// The engines' model caches (held in `AppState`).
@@ -495,6 +501,23 @@ pub fn transcribe_preview(
         Engine::Cohere(path) => transcribe_cpp_text(caches, path, samples, language, None, Some(&stop)),
         Engine::Moonshine(_) => transcribe_text(caches, engine, samples, language, initial_prompt),
     }
+}
+
+/// A live preview's words, timed in ms from the start of `samples`, for an
+/// engine that `times_words`.
+pub fn preview_words(
+    caches: Caches,
+    engine: &mut Engine,
+    samples: &[f32],
+    stop: Arc<AtomicBool>,
+) -> Result<Vec<parakeet::Word>, String> {
+    let Engine::Parakeet(path) = engine else {
+        return Err("this speech model does not time its words".into());
+    };
+    if samples.len() < 1600 || stt::is_effectively_silent(samples) {
+        return Ok(Vec::new());
+    }
+    Ok(caches.parakeet.transcribe_with(path, samples, None, None, Some(&stop))?.words)
 }
 
 /// Transcribe a chunk to a single plain string (used by dictation).

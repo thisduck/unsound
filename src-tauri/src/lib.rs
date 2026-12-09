@@ -19,6 +19,7 @@ mod glossary;
 #[cfg(target_os = "macos")]
 mod globe;
 mod hotkeys;
+mod live_agreement;
 mod llm;
 mod meeting;
 mod meeting_indicator;
