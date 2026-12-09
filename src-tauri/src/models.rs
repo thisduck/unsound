@@ -70,26 +70,60 @@ pub enum SttEngine {
     Moonshine,
 }
 
-/// Speech model ids that were removed, and the model that replaces each.
+/// A removed model: its id, the model that replaces it, and its file or
+/// folder in the models directory.
+struct Retired {
+    id: &'static str,
+    replacement: &'static str,
+    on_disk: &'static str,
+}
+
+const fn retired(id: &'static str, replacement: &'static str, on_disk: &'static str) -> Retired {
+    Retired { id, replacement, on_disk }
+}
+
 /// `parakeet-tdt-v3` was the sherpa-onnx (CPU, int8) build of Parakeet v3.
-const RENAMED: &[(&str, &str)] = &[("parakeet-tdt-v3", "parakeet-tdt-0.6b-v3")];
+/// The small Whispers trail Parakeet and Turbo on accuracy; Turbo Q5 keeps
+/// every language in less space than Medium. The sub-3B language models were
+/// too weak for cleanup and notes.
+const RETIRED: &[Retired] = &[
+    retired("parakeet-tdt-v3", "parakeet-tdt-0.6b-v3", "parakeet-tdt-v3"),
+    retired("whisper-tiny", "whisper-large-v3-turbo-q5", "ggml-tiny.bin"),
+    retired("whisper-base", "whisper-large-v3-turbo-q5", "ggml-base.bin"),
+    retired("whisper-base-en", "whisper-large-v3-turbo-q5", "ggml-base.en.bin"),
+    retired("whisper-small", "whisper-large-v3-turbo-q5", "ggml-small.bin"),
+    retired("whisper-small-en", "whisper-large-v3-turbo-q5", "ggml-small.en.bin"),
+    retired("qwen2.5-1.5b", "qwen3-4b", "qwen2.5-1.5b-instruct-q4_k_m.gguf"),
+    retired("llama-3.2-1b", "qwen3-4b", "Llama-3.2-1B-Instruct-Q4_K_M.gguf"),
+];
 
 /// The current id for a possibly removed one.
 pub fn migrate_id(id: &str) -> &str {
-    RENAMED
+    RETIRED
         .iter()
-        .find(|(old, _)| *old == id)
-        .map_or(id, |(_, new)| new)
+        .find(|r| r.id == id)
+        .map_or(id, |r| r.replacement)
 }
 
 /// Remove the files of models that no longer exist (they are not listed, so
-/// the user could never delete them). Called once at launch.
+/// the user could never delete them), with any unfinished download. Called
+/// once at launch.
 pub fn remove_retired(app: &AppHandle) {
     let Ok(dir) = models_dir(app) else { return };
-    for (old, _) in RENAMED {
-        let path = dir.join(old);
-        if path.is_dir() {
-            match fs::remove_dir_all(&path) {
+    // A custom model may have been downloaded under the same file name.
+    let listed: Vec<PathBuf> = catalog_entries(app)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|m| model_path(app, m).ok())
+        .collect();
+    for r in RETIRED {
+        let path = dir.join(r.on_disk);
+        for path in [path.with_extension("part"), path] {
+            if listed.contains(&path) || !path.exists() {
+                continue;
+            }
+            let removed = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+            match removed {
                 Ok(()) => eprintln!("[models] removed retired model files {}", path.display()),
                 Err(e) => eprintln!("[models] could not remove {}: {e}", path.display()),
             }
@@ -207,56 +241,6 @@ pub(crate) fn builtin_registry() -> Vec<ModelInfo> {
     const LLAMA_LANGS: &str = "English + 7 languages (es, fr, de, it, pt, hi, th)";
     vec![
         // --- Speech to text (whisper.cpp GGML) ---
-        m(
-            "whisper-tiny",
-            "Whisper Tiny",
-            ModelKind::Stt,
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin",
-            78 * MB,
-            "Fastest, lowest accuracy. Good for quick tests.",
-            WHISPER_LANGS,
-            false,
-        ),
-        m(
-            "whisper-base",
-            "Whisper Base",
-            ModelKind::Stt,
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
-            148 * MB,
-            "Fast with reasonable accuracy.",
-            WHISPER_LANGS,
-            false,
-        ),
-        m(
-            "whisper-base-en",
-            "Whisper Base (English)",
-            ModelKind::Stt,
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin",
-            148 * MB,
-            "Slightly better than Base when you only speak English.",
-            EN_ONLY,
-            false,
-        ),
-        m(
-            "whisper-small",
-            "Whisper Small",
-            ModelKind::Stt,
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
-            488 * MB,
-            "Good balance of speed and accuracy.",
-            WHISPER_LANGS,
-            false,
-        ),
-        m(
-            "whisper-small-en",
-            "Whisper Small (English)",
-            ModelKind::Stt,
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin",
-            488 * MB,
-            "Slightly better than Small when you only speak English.",
-            EN_ONLY,
-            false,
-        ),
         m(
             "whisper-medium",
             "Whisper Medium",
@@ -389,16 +373,6 @@ pub(crate) fn builtin_registry() -> Vec<ModelInfo> {
         ),
         // --- Text cleanup (llama.cpp GGUF) ---
         m(
-            "qwen2.5-1.5b",
-            "Qwen 2.5 1.5B Instruct (Q4_K_M)",
-            ModelKind::Llm,
-            "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-            1 * GB,
-            "Small and fast; fine for light cleanup.",
-            QWEN_LANGS,
-            false,
-        ),
-        m(
             "qwen2.5-3b",
             "Qwen 2.5 3B Instruct (Q4_K_M)",
             ModelKind::Llm,
@@ -445,16 +419,6 @@ pub(crate) fn builtin_registry() -> Vec<ModelInfo> {
             "https://huggingface.co/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF/resolve/main/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
             4920 * MB,
             "Strong instruction following and style mimicry.",
-            LLAMA_LANGS,
-            false,
-        ),
-        m(
-            "llama-3.2-1b",
-            "Llama 3.2 1B Instruct (Q4_K_M)",
-            ModelKind::Llm,
-            "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
-            808 * MB,
-            "Very fast, lighter cleanup quality.",
             LLAMA_LANGS,
             false,
         ),
@@ -662,9 +626,6 @@ const FALLBACK_WHISPER: &[&str] = &[
     "whisper-large-v3",
     "whisper-large-v3-q5",
     "whisper-medium",
-    "whisper-small",
-    "whisper-base",
-    "whisper-tiny",
 ];
 
 /// Recommended default speaker-embedding model.
@@ -1047,14 +1008,18 @@ mod tests {
     }
 
     #[test]
-    fn removed_sherpa_parakeet_maps_to_the_new_v3() {
+    fn removed_models_map_to_listed_replacements() {
         assert_eq!(migrate_id("parakeet-tdt-v3"), "parakeet-tdt-0.6b-v3");
-        assert_eq!(migrate_id("whisper-large-v3-turbo"), "whisper-large-v3-turbo");
+        assert_eq!(migrate_id("whisper-small-en"), "whisper-large-v3-turbo-q5");
+        assert_eq!(migrate_id("llama-3.2-1b"), "qwen3-4b");
+        assert_eq!(migrate_id("whisper-medium"), "whisper-medium");
         let reg = builtin_registry();
-        assert!(reg.iter().all(|m| m.id != "parakeet-tdt-v3"));
-        // Every replacement exists, so a migrated id never dangles.
-        for (_, new) in RENAMED {
-            assert!(reg.iter().any(|m| m.id == *new), "{new}");
+        for r in RETIRED {
+            assert!(reg.iter().all(|m| m.id != r.id), "{} is still listed", r.id);
+            // Every replacement exists, so a migrated id never dangles.
+            let new = reg.iter().find(|m| m.id == r.replacement).unwrap_or_else(|| panic!("{}", r.replacement));
+            // Its file name differs, so launch cleanup never deletes it.
+            assert!(new.filename != r.on_disk && new.id != r.on_disk);
         }
     }
 
@@ -1151,8 +1116,8 @@ mod tests {
             fallback_whisper(&models).map(|m| m.id.clone())
         };
         assert_eq!(pick(&["parakeet-tdt-0.6b-v3"]), None);
-        assert_eq!(pick(&["whisper-small-en", "indic-whisper-medium"]), None);
-        assert_eq!(pick(&["whisper-tiny", "whisper-large-v3-turbo"]).as_deref(), Some("whisper-large-v3-turbo"));
-        assert_eq!(pick(&["whisper-base", "whisper-small"]).as_deref(), Some("whisper-small"));
+        assert_eq!(pick(&["indic-whisper-medium"]), None);
+        assert_eq!(pick(&["whisper-medium", "whisper-large-v3-turbo"]).as_deref(), Some("whisper-large-v3-turbo"));
+        assert_eq!(pick(&["whisper-medium", "whisper-hindi2hinglish"]).as_deref(), Some("whisper-medium"));
     }
 }

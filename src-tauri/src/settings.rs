@@ -292,15 +292,23 @@ pub fn load(app: &AppHandle) -> Settings {
         default_style: raw.default_style.unwrap_or_default(),
         dictionary: raw.dictionary.unwrap_or_default(),
         command_keys: raw.command_keys.unwrap_or_default(),
-        assistant: raw.assistant.unwrap_or_default(),
+        assistant: raw.assistant.map(migrate_assistant).unwrap_or_default(),
         meetings: raw.meetings.map(migrate_meetings).unwrap_or_default(),
     }
 }
 
-/// A removed speech model id becomes its replacement.
+/// A removed model id becomes its replacement.
 fn migrate_meetings(mut m: MeetingSettings) -> MeetingSettings {
-    m.speech_model = crate::models::migrate_id(&m.speech_model).to_string();
+    use crate::models::migrate_id;
+    m.speech_model = migrate_id(&m.speech_model).to_string();
+    m.post_speech_model = migrate_id(&m.post_speech_model).to_string();
+    m.summary_model = migrate_id(&m.summary_model).to_string();
     m
+}
+
+fn migrate_assistant(mut a: AssistantSettings) -> AssistantSettings {
+    a.local_model = crate::models::migrate_id(&a.local_model).to_string();
+    a
 }
 
 pub fn save(app: &AppHandle, settings: &Settings) -> Result<(), String> {

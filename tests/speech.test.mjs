@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { fallbackWhisper, languageNote, migrateSttId, supportedLanguageNames } from "../src/speech.ts";
+import { fallbackWhisper, languageNote, migrateModelId, supportedLanguageNames } from "../src/speech.ts";
 
 const model = (id, extra = {}) => ({
   id,
@@ -23,19 +23,21 @@ const v3 = model("parakeet-tdt-0.6b-v3", {
   supportedLanguages: ["bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "ru", "sk", "sl", "es", "sv", "uk"],
 });
 const turbo = model("whisper-large-v3-turbo", { name: "Whisper Turbo", engine: "whisper" });
-const tiny = model("whisper-tiny", { name: "Whisper Tiny", engine: "whisper" });
+const medium = model("whisper-medium", { name: "Whisper Medium", engine: "whisper" });
 
-test("the removed sherpa Parakeet id becomes the new v3", () => {
-  assert.equal(migrateSttId("parakeet-tdt-v3"), "parakeet-tdt-0.6b-v3");
-  assert.equal(migrateSttId("whisper-large-v3-turbo"), "whisper-large-v3-turbo");
-  assert.equal(migrateSttId(""), "");
+test("a removed model id becomes its replacement", () => {
+  assert.equal(migrateModelId("parakeet-tdt-v3"), "parakeet-tdt-0.6b-v3");
+  assert.equal(migrateModelId("whisper-small-en"), "whisper-large-v3-turbo-q5");
+  assert.equal(migrateModelId("qwen2.5-1.5b"), "qwen3-4b");
+  assert.equal(migrateModelId("whisper-large-v3-turbo"), "whisper-large-v3-turbo");
+  assert.equal(migrateModelId(""), "");
 });
 
 test("the fallback is the most accurate downloaded multilingual Whisper", () => {
-  assert.equal(fallbackWhisper([v3, tiny, turbo])?.id, "whisper-large-v3-turbo");
-  assert.equal(fallbackWhisper([v3, tiny, model("whisper-large-v3-turbo-q5")])?.id, "whisper-large-v3-turbo-q5");
-  assert.equal(fallbackWhisper([v3, { ...turbo, downloaded: false }, tiny])?.id, "whisper-tiny");
-  assert.equal(fallbackWhisper([v3, model("whisper-small-en")]), undefined);
+  assert.equal(fallbackWhisper([v3, medium, turbo])?.id, "whisper-large-v3-turbo");
+  assert.equal(fallbackWhisper([v3, medium, model("whisper-large-v3-turbo-q5")])?.id, "whisper-large-v3-turbo-q5");
+  assert.equal(fallbackWhisper([v3, { ...turbo, downloaded: false }, medium])?.id, "whisper-medium");
+  assert.equal(fallbackWhisper([v3, model("indic-whisper-medium")]), undefined);
 });
 
 test("no note when the model simply transcribes the language", () => {

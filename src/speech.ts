@@ -1,12 +1,20 @@
 import type { ModelInfo } from "./api";
 import { LANGUAGES } from "./languages.ts";
 
-/// Removed speech model ids and their replacements (mirrors `models::RENAMED`).
-/// `parakeet-tdt-v3` was the sherpa-onnx build of Parakeet v3.
-const RENAMED: Record<string, string> = { "parakeet-tdt-v3": "parakeet-tdt-0.6b-v3" };
+/// Removed model ids and their replacements (mirrors `models::RETIRED`).
+const RETIRED: Record<string, string> = {
+  "parakeet-tdt-v3": "parakeet-tdt-0.6b-v3",
+  "whisper-tiny": "whisper-large-v3-turbo-q5",
+  "whisper-base": "whisper-large-v3-turbo-q5",
+  "whisper-base-en": "whisper-large-v3-turbo-q5",
+  "whisper-small": "whisper-large-v3-turbo-q5",
+  "whisper-small-en": "whisper-large-v3-turbo-q5",
+  "qwen2.5-1.5b": "qwen3-4b",
+  "llama-3.2-1b": "qwen3-4b",
+};
 
-export function migrateSttId(id: string): string {
-  return RENAMED[id] ?? id;
+export function migrateModelId(id: string): string {
+  return RETIRED[id] ?? id;
 }
 
 /// Whisper models that stand in for a model without the spoken language,
@@ -17,9 +25,6 @@ const FALLBACK_WHISPER = [
   "whisper-large-v3",
   "whisper-large-v3-q5",
   "whisper-medium",
-  "whisper-small",
-  "whisper-base",
-  "whisper-tiny",
 ];
 
 export function fallbackWhisper(models: ModelInfo[]): ModelInfo | undefined {
