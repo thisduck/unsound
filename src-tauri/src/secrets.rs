@@ -215,6 +215,7 @@ mod tests {
         set(key, "s3cret").unwrap();
         assert_eq!(get(key).as_deref(), Some("s3cret"));
         // Verify dev file is created with owner-only 0600 permissions.
+        #[cfg(debug_assertions)]
         if use_dev_file() {
             let p = dev_file::path().unwrap();
             let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
@@ -226,6 +227,7 @@ mod tests {
         set(key, "").unwrap(); // empty deletes
         assert_eq!(get(key), None);
         delete(key).unwrap(); // deleting a missing key is fine
+        #[cfg(debug_assertions)]
         if use_dev_file() {
             if let Some(p) = dev_file::path() {
                 let _ = std::fs::remove_file(p);
