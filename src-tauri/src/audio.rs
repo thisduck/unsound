@@ -547,7 +547,7 @@ pub fn wait_for_trailing_audio(state: &AudioState) {
     wait_for_trailing_audio_with(state, STOP_TAIL_MIN, STOP_TAIL_MAX, STOP_TAIL_POLL);
 }
 
-fn trailing_audio_snapshot(state: &AudioState) -> Option<(usize, f32)> {
+fn trailing_audio_snapshot(state: &AudioState) -> Option<(usize, usize, f32)> {
     let active = state.active.lock().unwrap();
     let rec = active.as_ref()?;
     let raw = rec.buffer.lock().unwrap();
@@ -574,7 +574,7 @@ fn trailing_audio_snapshot(state: &AudioState) -> Option<(usize, f32)> {
             / slice.len() as f64;
         var.sqrt() as f32
     };
-    Some((total, rms))
+    Some((total, window, rms))
 }
 
 fn wait_for_trailing_audio_with(
@@ -583,22 +583,35 @@ fn wait_for_trailing_audio_with(
     max_tail: std::time::Duration,
     poll: std::time::Duration,
 ) {
-    let Some((start_len, _)) = trailing_audio_snapshot(state) else {
+    let started = std::time::Instant::now();
+    poll_trailing_audio(state, min_tail, max_tail, poll, || started.elapsed(), std::thread::sleep);
+}
+
+fn poll_trailing_audio(
+    state: &AudioState,
+    min_tail: std::time::Duration,
+    max_tail: std::time::Duration,
+    poll: std::time::Duration,
+    elapsed: impl Fn() -> std::time::Duration,
+    mut wait: impl FnMut(std::time::Duration),
+) {
+    let Some((start_len, window, _)) = trailing_audio_snapshot(state) else {
         return;
     };
-    let started = std::time::Instant::now();
     loop {
         if state.capture_error.lock().unwrap().is_some() {
             return;
         }
-        let elapsed = started.elapsed();
-        let Some((len, rms)) = trailing_audio_snapshot(state) else {
+        let elapsed = elapsed();
+        let Some((len, _, rms)) = trailing_audio_snapshot(state) else {
             return;
         };
         if elapsed >= max_tail {
             return;
         }
-        if elapsed >= min_tail && (len == start_len || rms < STOP_TAIL_VOICE_RMS) {
+        // A delayed callback can leave only pre-release silence in the buffer.
+        // Require a fresh quiet window before ending early.
+        if elapsed >= min_tail && len >= start_len + window && rms < STOP_TAIL_VOICE_RMS {
             return;
         }
         let remaining = if elapsed < min_tail {
@@ -606,7 +619,7 @@ fn wait_for_trailing_audio_with(
         } else {
             (max_tail - elapsed).min(poll)
         };
-        std::thread::sleep(remaining);
+        wait(remaining);
     }
 }
 
@@ -789,6 +802,28 @@ mod reliability_tests {
         assert_eq!(owner(&state), Some(Owner::Dictation));
         assert_eq!(stop_recording(&state).unwrap().sample_count, 800);
         assert_eq!(*state.last_recording.lock().unwrap(), vec![0.5; 800]);
+    }
+
+    #[test]
+    fn delayed_final_callback_reaches_the_saved_dictation() {
+        let state = AudioState::default();
+        let buffer = disconnected(&state);
+        state.active.lock().unwrap().as_mut().unwrap().owner = Owner::Dictation;
+        buffer.lock().unwrap().extend([0.0; 1600]);
+        let clock = std::cell::Cell::new(std::time::Duration::ZERO);
+        poll_trailing_audio(&state, STOP_TAIL_MIN, STOP_TAIL_MAX, STOP_TAIL_POLL, || clock.get(), |dt| {
+            let now = clock.get() + dt;
+            clock.set(now);
+            if now == STOP_TAIL_MIN + STOP_TAIL_POLL {
+                buffer.lock().unwrap().extend([0.1, -0.1].repeat(800));
+            } else if now > STOP_TAIL_MIN + STOP_TAIL_POLL {
+                buffer.lock().unwrap().extend([0.0; 1600]);
+            }
+            assert!(now <= STOP_TAIL_MAX);
+        });
+        stop_recording(&state).unwrap();
+        assert!(state.last_recording.lock().unwrap().contains(&0.1));
+        assert!(clock.get() < STOP_TAIL_MAX);
     }
 
     #[test]

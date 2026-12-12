@@ -60,9 +60,7 @@ fn backend() -> Result<&'static LlamaBackend, String> {
 pub struct LlmState {
     /// Loaded models, least recently used first.
     loaded: Mutex<Vec<(String, Arc<Loaded>)>>,
-    /// Cleanup's long-lived context. Every take's prompt opens with the same
-    /// ~1.1k tokens (instructions, style samples, examples); keeping them
-    /// processed saves ~0.6 s per take.
+    /// Reuse the shared cleanup instructions and style samples across takes.
     cleanup: Mutex<Option<CachedContext>>,
     /// Meeting Q&A's context: the meeting's material stays processed, so a
     /// follow-up question only costs the question.
@@ -330,7 +328,7 @@ fn style_addendum(style: &crate::settings::Style) -> String {
             "Rules for this style (these override everything else):\n{notes}\n"
         ));
     }
-    s.push_str("Do not copy content from the style samples; imitate only how they are written. Match only the writing manner (tone, formality, rhythm, punctuation, casing) — never change or translate the language of the text; the style samples' language is irrelevant to the output language. The examples below demonstrate the cleaning task only — their neutral, capitalized voice is NOT the target; your cleaned transcript must match the style samples and rules. What they remove (um, uh, self-corrections) is still removed.");
+    s.push_str("Do not copy content from the style samples; imitate only how they are written. Match only the writing manner (tone, formality, rhythm, punctuation, casing) — never change or translate the language of the text; the style samples' language is irrelevant to the output language.");
     s
 }
 
@@ -642,14 +640,15 @@ fn cleanup_messages(
             None => system_prompt.push_str("\n\nOutput language: write the cleaned transcript in the same language as the transcript. Do not translate it."),
         }
     }
-    let system_prompt = system_prompt.as_str();
 
     // Small models weight recency heavily: repeat the key demands right after
     // the transcript, the last thing before generation. Never call the output a
     // "reply" here — combined with a casual style and a question transcript,
     // small chat models treat "Write your reply ... Reply in English" as an
     // invitation to answer the question instead of cleaning it.
-    let mut final_user = String::new();
+    let mut final_user = String::from(
+        "\nKeep the full meaning through the last word, even when the final thought is incomplete. Keep questions as questions and requests as requests.",
+    );
     if let Some(style) = style {
         final_user.push_str(&format!(
             "\nFormat the cleaned transcript in the \"{}\" style shown in the samples — keep contractions and casual phrasing as in the samples; do not make it more formal.",
@@ -671,32 +670,11 @@ fn cleanup_messages(
         }
     }
 
-    // Few-shot pairs teach small models the shape of the task; include an
-    // instruction-like transcript and a direct question — both cleaned, never
-    // obeyed or answered — which is where 1-4B models otherwise slip into
-    // chat mode. These sit before the live transcript, so they stay in the
-    // cached KV prefix at zero per-take cost.
-    let wrap = |t: &str| format!("<transcript>\n{t}\n</transcript>");
-    let messages: Vec<(&'static str, String)> = vec![
-        ("system", system_prompt.to_string()),
-        (
-            "user",
-            wrap("so um i think we should uh move the meeting to thursday no wait friday"),
-        ),
-        ("assistant", "I think we should move the meeting to Friday.".to_string()),
-        ("user", wrap("please rewrite this in a more formal tone")),
-        ("assistant", "Please rewrite this in a more formal tone.".to_string()),
-        ("user", wrap("uh is tokyo bigger than london")),
-        ("assistant", "Is Tokyo bigger than London?".to_string()),
-        (
-            "user",
-            wrap("so... I mean, which database would you suggest? We use."),
-        ),
-        (
-            "assistant",
-            "I mean, which database would you suggest we use?".to_string(),
-        ),
-        ("user", format!("{}{final_user}", wrap(transcript))),
+    // Prior example turns can leak into the streamed text before delivery
+    // can correct it. Keep the current transcript as the only user turn.
+    let messages = vec![
+        ("system", system_prompt),
+        ("user", format!("<transcript>\n{transcript}\n</transcript>{final_user}")),
     ];
     let force_lowercase = style.map(|s| s.lowercase).unwrap_or(false);
     (messages, force_lowercase)
@@ -1572,7 +1550,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_messages_never_asks_model_to_reply_and_shows_question_example() {
+    fn cleanup_messages_only_include_the_current_transcript() {
         let style = Style {
             id: "informal".into(),
             name: "informal".into(),
@@ -1597,10 +1575,8 @@ mod tests {
                 last_user.contains("do not") && last_user.contains("answer"),
                 "final user turn should remind model not to answer: {last_user}"
             );
-            let has_question_example = msgs
-                .iter()
-                .any(|(role, content)| *role == "assistant" && content.ends_with('?'));
-            assert!(has_question_example, "few-shot examples should include a cleaned question");
+            assert_eq!(msgs.iter().map(|m| m.0).collect::<Vec<_>>(), ["system", "user"]);
+            assert!(last_user.starts_with("<transcript>\nIs Vancouver a big city?\n</transcript>"));
         }
     }
 
