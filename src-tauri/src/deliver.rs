@@ -8,7 +8,7 @@ use tauri::AppHandle;
 /// clipboard is deliberately never touched — only the explicit copy buttons
 /// in the UI use it. Requires the Accessibility permission on macOS.
 pub fn deliver_text(app: &AppHandle, text: &str) -> Result<(), String> {
-    type_on_main(app, with_trailing_space(text))
+    type_on_main(app, Input::Text(with_trailing_space(&inline_text(text))))
 }
 
 /// Trail a space so back-to-back dictations don't run their words together
@@ -23,74 +23,63 @@ fn with_trailing_space(text: &str) -> String {
 
 /// Press Return in the frontmost app (sends a dictated message).
 pub fn press_return(app: &AppHandle) -> Result<(), String> {
-    type_on_main(app, "\n".into())
+    type_on_main(app, Input::Return)
 }
 
-fn type_on_main(app: &AppHandle, text: String) -> Result<(), String> {
+enum Input {
+    Text(String),
+    Return,
+}
+
+// Chat apps can submit on Return or move focus on Tab. Keep formatting in
+// history, but collapse runs of these separators when typing into another app.
+fn inline_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut separator = false;
+    for ch in text.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') {
+            if !separator {
+                out.push(' ');
+            }
+            separator = true;
+        } else {
+            out.push(ch);
+            separator = false;
+        }
+    }
+    out
+}
+
+fn type_on_main(app: &AppHandle, input: Input) -> Result<(), String> {
     // Run on the main thread (matches macOS 26 input-API expectations and keeps
     // our thread-local CGEventSource alive across calls without Send unsafety).
     let (tx, rx) = mpsc::channel::<Result<(), String>>();
     app.run_on_main_thread(move || {
-        let _ = tx.send(type_text(&text));
+        let _ = tx.send(type_input(input));
     })
     .map_err(|e| e.to_string())?;
     rx.recv_timeout(std::time::Duration::from_secs(10))
         .map_err(|_| "typing the text timed out".to_string())?
 }
 
-/// One keystroke operation: either a special key (`\t`, `\n`) or a UTF-16
-/// slice of at most 20 code units (macOS `CGEventKeyboardSetUnicodeString`'s
-/// per-event limit), never splitting a surrogate pair.
-#[derive(Debug, PartialEq, Eq)]
-enum KeyOp {
-    Tab,
-    Return,
-    Unicode(Vec<u16>),
-}
-
-/// Split `text` into macOS CGEvent-sized keystroke operations.
-fn plan_key_ops(text: &str) -> Vec<KeyOp> {
+/// Split Unicode text at the macOS event limit without splitting surrogate pairs.
+#[cfg(any(target_os = "macos", test))]
+fn unicode_chunks(text: &str) -> Vec<Vec<u16>> {
     const MAX_UTF16: usize = 20;
-    let mut ops = Vec::new();
-    let mut buf: Vec<u16> = Vec::with_capacity(MAX_UTF16);
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\t' => {
-                if !buf.is_empty() {
-                    ops.push(KeyOp::Unicode(std::mem::take(&mut buf)));
-                }
-                ops.push(KeyOp::Tab);
-            }
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                if !buf.is_empty() {
-                    ops.push(KeyOp::Unicode(std::mem::take(&mut buf)));
-                }
-                ops.push(KeyOp::Return);
-            }
-            '\n' => {
-                if !buf.is_empty() {
-                    ops.push(KeyOp::Unicode(std::mem::take(&mut buf)));
-                }
-                ops.push(KeyOp::Return);
-            }
-            c => {
-                let mut enc = [0u16; 2];
-                let units = c.encode_utf16(&mut enc);
-                if buf.len() + units.len() > MAX_UTF16 {
-                    ops.push(KeyOp::Unicode(std::mem::take(&mut buf)));
-                }
-                buf.extend_from_slice(units);
-            }
+    let mut chunks = Vec::new();
+    let mut buf = Vec::with_capacity(MAX_UTF16);
+    for ch in text.chars() {
+        let mut enc = [0u16; 2];
+        let units = ch.encode_utf16(&mut enc);
+        if buf.len() + units.len() > MAX_UTF16 {
+            chunks.push(std::mem::take(&mut buf));
         }
+        buf.extend_from_slice(units);
     }
     if !buf.is_empty() {
-        ops.push(KeyOp::Unicode(buf));
+        chunks.push(buf);
     }
-    ops
+    chunks
 }
 
 /// Post synthesized Unicode keystrokes directly via Quartz `CGEvent`, reusing
@@ -98,7 +87,7 @@ fn plan_key_ops(text: &str) -> Vec<KeyOp> {
 /// `Drop` handler, which slept 20 ms per 20-char chunk on the main thread
 /// (480 ms+ on a paragraph, and 20 ms on every streamed token batch).
 #[cfg(target_os = "macos")]
-fn type_text(text: &str) -> Result<(), String> {
+fn type_input(input: Input) -> Result<(), String> {
     use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, KeyCode};
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     use std::cell::RefCell;
@@ -106,11 +95,6 @@ fn type_text(text: &str) -> Result<(), String> {
 
     thread_local! {
         static EVENT_SOURCE: RefCell<Option<CGEventSource>> = const { RefCell::new(None) };
-    }
-
-    let ops = plan_key_ops(text);
-    if ops.is_empty() {
-        return Ok(());
     }
 
     EVENT_SOURCE.with(|cell| {
@@ -121,27 +105,20 @@ fn type_text(text: &str) -> Result<(), String> {
             *slot = Some(src);
         }
         let source = slot.as_ref().unwrap();
-        let last = ops.len() - 1;
-        for (i, op) in ops.into_iter().enumerate() {
-            match op {
-                KeyOp::Tab => {
-                    post_keycode(source, KeyCode::TAB)?;
-                }
-                KeyOp::Return => {
-                    post_keycode(source, KeyCode::RETURN)?;
-                }
-                KeyOp::Unicode(units) => {
-                    let event = CGEvent::new_keyboard_event(source.clone(), 0, true)
-                        .map_err(|()| "typing failed (is Accessibility allowed?)".to_string())?;
-                    event.set_string_from_utf16_unchecked(&units);
-                    event.set_flags(CGEventFlags::CGEventFlagNull);
-                    event.post(CGEventTapLocation::HID);
-                }
-            }
+        let Input::Text(text) = input else {
+            return post_keycode(source, KeyCode::RETURN);
+        };
+        let chunks = unicode_chunks(&text);
+        for (i, units) in chunks.iter().enumerate() {
+            let event = CGEvent::new_keyboard_event(source.clone(), 0, true)
+                .map_err(|()| "typing failed (is Accessibility allowed?)".to_string())?;
+            event.set_string_from_utf16_unchecked(units);
+            event.set_flags(CGEventFlags::CGEventFlagNull);
+            event.post(CGEventTapLocation::HID);
             // Brief spacing only between consecutive chunks of a multi-chunk
             // burst so Chromium/Electron HID queues keep exact order; single
             // streaming batches pay 0 µs.
-            if i < last {
+            if i + 1 < chunks.len() {
                 std::thread::sleep(Duration::from_micros(500));
             }
         }
@@ -165,12 +142,14 @@ fn post_keycode(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn type_text(text: &str) -> Result<(), String> {
+fn type_input(input: Input) -> Result<(), String> {
     let mut enigo = Enigo::new(&EnigoSettings::default())
         .map_err(|e| format!("keystroke synthesis unavailable: {e}"))?;
-    enigo
-        .text(text)
-        .map_err(|e| format!("typing failed (is Accessibility allowed?): {e}"))
+    match input {
+        Input::Text(text) => enigo.text(&text),
+        Input::Return => enigo.key(enigo::Key::Return, enigo::Direction::Click),
+    }
+    .map_err(|e| format!("typing failed (is Accessibility allowed?): {e}"))
 }
 
 // ---- typing a reply while it streams ---------------------------------------
@@ -224,7 +203,7 @@ impl StreamTyper {
     /// Start typing into the app that is in front now.
     pub fn start(app: &AppHandle, target: Option<String>) -> Self {
         let app = app.clone();
-        Self::spawn(move |text| type_on_main(&app, text.to_string()), crate::frontapp::frontmost_app, target)
+        Self::spawn(move |text| type_on_main(&app, Input::Text(text.to_string())), crate::frontapp::frontmost_app, target)
     }
 
     fn spawn(
@@ -242,8 +221,8 @@ impl StreamTyper {
                     msg = next;
                 }
                 let (want, last) = match msg {
-                    Msg::Partial(reply) => (committable(&reply).to_string(), false),
-                    Msg::Done(Some(reply)) => (with_trailing_space(&reply), true),
+                    Msg::Partial(reply) => (inline_text(committable(&reply)), false),
+                    Msg::Done(Some(reply)) => (with_trailing_space(&inline_text(&reply)), true),
                     Msg::Done(None) => break,
                 };
                 let Some(rest) = want.strip_prefix(typed.as_str()) else {
@@ -381,26 +360,39 @@ mod tests {
     }
 
     #[test]
-    fn plan_key_ops_splits_utf16_chunks_without_breaking_surrogate_pairs() {
-        // 19 ASCII chars + 1 emoji (2 UTF-16 units) = 21 units → must split before the emoji.
-        let s = format!("{}🚀hi\r\nnext\tend", "a".repeat(19));
-        let ops = plan_key_ops(&s);
+    fn unicode_chunks_never_split_surrogate_pairs() {
+        let s = format!("{}🚀hi", "a".repeat(19));
         assert_eq!(
-            ops,
+            unicode_chunks(&s),
             vec![
-                KeyOp::Unicode("a".repeat(19).encode_utf16().collect()),
-                KeyOp::Unicode("🚀hi".encode_utf16().collect()),
-                KeyOp::Return,
-                KeyOp::Unicode("next".encode_utf16().collect()),
-                KeyOp::Tab,
-                KeyOp::Unicode("end".encode_utf16().collect()),
+                "a".repeat(19).encode_utf16().collect::<Vec<_>>(),
+                "🚀hi".encode_utf16().collect(),
             ]
         );
-        // Every Unicode op fits within CGEventKeyboardSetUnicodeString's 20-unit cap.
-        for op in &ops {
-            if let KeyOp::Unicode(u) = op {
-                assert!(u.len() <= 20);
-            }
+    }
+
+    #[test]
+    fn dictation_separators_cannot_send_or_change_focus() {
+        for separator in ["\r", "\n", "\r\n", "\n\n", "\t"] {
+            assert_eq!(inline_text(&format!("First.{separator}Second.")), "First. Second.");
         }
+    }
+
+    #[test]
+    fn streamed_paragraphs_keep_all_sentences_without_return() {
+        let (tx, rx) = mpsc::channel();
+        let mut t = StreamTyper::spawn(move |s| {
+            tx.send(s.to_owned()).unwrap();
+            Ok(())
+        }, || None, None);
+        t.push("First.\r");
+        let next = || rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!(next(), "First.");
+        t.push("\n\nSecond.");
+        assert_eq!(next(), " Second.");
+        let typed = t.finish("First.\r\n\nSecond.\nThird.");
+        assert_eq!(next(), " Third. ");
+        assert_eq!(typed.text, "First. Second. Third. ");
+        assert!(typed.stopped.is_none());
     }
 }
