@@ -63,7 +63,7 @@ impl Matcher {
         }
         let mut profile = embeddings[0].0.clone();
         for (i, (v, _)) in embeddings.iter().enumerate().skip(1) {
-            profile = speakers::blend(&profile, i as u32, v);
+            profile = speakers::blend_weighted(&profile, i as u32, v, 1);
         }
         if embeddings
             .iter()
