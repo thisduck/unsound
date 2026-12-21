@@ -14,6 +14,7 @@ mod deliver;
 pub mod detect;
 pub mod echo;
 mod dictation;
+mod voice;
 mod frontapp;
 mod glossary;
 #[cfg(target_os = "macos")]
@@ -81,6 +82,8 @@ enum ShortcutMode {
 #[derive(Default)]
 pub struct AppState {
     audio: AudioState,
+    enrollment: voice::Enrollment,
+    take_voice: Mutex<Option<Vec<f32>>>,
     stt: SttState,
     /// Cached Parakeet model (transcribe.cpp), like `stt` for Whisper.
     parakeet: parakeet::ParakeetState,
@@ -143,7 +146,10 @@ fn start_recording(app: AppHandle, state: State<AppState>) -> Result<(), String>
         eprintln!("[dictation] shortcut to start_recording: {} ms", waited.as_millis());
     }
     let _permit = updates::capture_permit()?;
+    let profile = voice::active(&app)?;
+    let mut take_voice = state.take_voice.lock().unwrap();
     if audio::owner(&state.audio) == Some(audio::Owner::Meeting) {
+        *take_voice = profile;
         let (tap, start) = audio::tap_begin(&state.audio)?;
         *state.audio.dictation_tap.lock().unwrap() = Some(tap);
         *state.dictation_tap_start.lock().unwrap() = start;
@@ -151,7 +157,9 @@ fn start_recording(app: AppHandle, state: State<AppState>) -> Result<(), String>
         return Ok(());
     }
     let mic = settings::load(&app).mic_device;
-    audio::start_recording(app, &state.audio, mic, audio::Owner::Dictation)
+    audio::start_recording(app, &state.audio, mic, audio::Owner::Dictation)?;
+    *take_voice = profile;
+    Ok(())
 }
 
 #[tauri::command]
@@ -183,7 +191,17 @@ async fn stop_recording(app: AppHandle, recording_id: Option<String>) -> Result<
         if recording_id.is_some() {
             audio::wait_for_trailing_audio(&state.audio);
         }
+        let profile = state.take_voice.lock().unwrap().take();
         let result = stop_dictation_recording(&app, &state);
+        if let Some(profile) = profile {
+            // Retry and queued transcription must only see checked audio.
+            let mut last = state.audio.last_recording.lock().unwrap();
+            let mut samples = std::mem::take(&mut *last);
+            if recording_id.is_some() && result.is_ok() {
+                voice::filter(&app, &mut samples, &profile)?;
+                *last = samples;
+            }
+        }
         let samples = recording_id.as_ref().filter(|_| result.is_ok())
             .map(|_| state.audio.last_recording.lock().unwrap().clone());
         let result = result?;
@@ -325,6 +343,10 @@ async fn start_live_dictation(
     target_lang: Option<String>,
     transliterate: Option<bool>,
 ) -> Result<(), String> {
+    // Captions and speculative cleanup would bypass speaker matching.
+    if app.state::<AppState>().take_voice.lock().unwrap().is_some() {
+        return Ok(());
+    }
     // Validate the model is present; the engine is built on the live thread.
     models::downloaded_model_path(&app, &model_id)?;
     let initial_prompt = vocab_prompt(&app);
@@ -1869,6 +1891,11 @@ pub fn run() {
             permissions::permissions_request,
             permissions::permissions_open_settings,
             permissions::relaunch_app,
+            voice::voice_status,
+            voice::start_voice_sample,
+            voice::finish_voice_sample,
+            voice::set_voice_enabled,
+            voice::delete_dictation_voice,
             list_microphones,
             set_microphone,
             list_takes,

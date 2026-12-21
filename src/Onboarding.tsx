@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
 import { formatBytes, ModelInfo } from "./api";
+import { VoiceSetup } from "./VoiceSetup";
 import { PermissionsStep } from "./Permissions";
-import { ModelLibrary, ModelRow, ShortcutsSection, useDownloads } from "./sections";
+import { PrefCard, ModelLibrary, ModelRow, ShortcutsSection, useDownloads } from "./sections";
 import { Icon, Logo } from "./ui";
 
 interface Props {
@@ -11,6 +12,7 @@ interface Props {
 }
 
 export function Onboarding({ models, onChanged, onDone }: Props) {
+  const [voiceBusy, setVoiceBusy] = useState(false);
   const [step, setStep] = useState(0);
   const [err, setErr] = useState<string | null>(null);
   const [browse, setBrowse] = useState(false);
@@ -98,7 +100,16 @@ export function Onboarding({ models, onChanged, onDone }: Props) {
       {error}
     </PermissionsStep>,
 
-    /* 4 · shortcut */
+    <div className="ob-step" key="voice">
+      <h1 className="ob-title">Dictation in shared spaces</h1>
+      <p className="ob-text">Optional. You can also set this up later in Settings → General.</p>
+      <PrefCard><VoiceSetup models={models} onBusy={setVoiceBusy} /></PrefCard>
+      <div className="ob-actions">
+        <button className="btn btn-primary ob-primary" disabled={voiceBusy} onClick={() => setStep(4)}>Continue</button>
+      </div>
+    </div>,
+
+    /* 5 · shortcut */
     <div className="ob-step" key="shortcut">
       <h1 className="ob-title">Dictate anywhere</h1>
       <p className="ob-text">
@@ -125,6 +136,7 @@ export function Onboarding({ models, onChanged, onDone }: Props) {
               <button
                 key={i}
                 className="ob-dot"
+                disabled={voiceBusy}
                 aria-current={i === step ? "step" : undefined}
                 onClick={() => {
                   setErr(null);
@@ -134,7 +146,7 @@ export function Onboarding({ models, onChanged, onDone }: Props) {
               />
             ))}
           </div>
-          {step < steps.length - 1 && (
+          {!voiceBusy && step < steps.length - 1 && (
             <button className="btn btn-quiet" onClick={onDone}>
               Skip for now
             </button>

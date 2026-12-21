@@ -759,7 +759,7 @@ fn make_vad(vad_path: &PathBuf) -> Option<SileroVad> {
     make_vad_with_silence(vad_path, 0.5)
 }
 
-fn make_vad_with_silence(vad_path: &PathBuf, min_silence_duration: f32) -> Option<SileroVad> {
+pub(crate) fn make_vad_with_silence(vad_path: &PathBuf, min_silence_duration: f32) -> Option<SileroVad> {
     #[cfg(feature = "automation")]
     if vad_path.as_os_str().is_empty() {
         return None;

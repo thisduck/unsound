@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { VoiceSetup } from "./VoiceSetup";
 import { getVersion } from "@tauri-apps/api/app";
 import { openUpdates } from "./UpdateCenter";
 import { api, ModelInfo, ModelKind } from "./api";
@@ -140,6 +141,7 @@ export function SettingsSheet({
       case "general":
         return (
           <GeneralPane
+            models={models}
             textScale={textScale}
             onTextScaleChange={onTextScaleChange}
             onReplayOnboarding={onReplayOnboarding}
@@ -233,11 +235,13 @@ export function SettingsSheet({
 /* ── General ─────────────────────────────────────────────────────── */
 
 function GeneralPane({
+  models,
   textScale,
   onTextScaleChange,
   onReplayOnboarding,
   onError,
 }: {
+  models: ModelInfo[];
   textScale: string;
   onTextScaleChange: (v: string) => void;
   onReplayOnboarding: () => void;
@@ -278,6 +282,7 @@ function GeneralPane({
           <PrefRow label="Microphone" desc="You can also switch it from the menu bar.">
             <MicPicker />
           </PrefRow>
+          <VoiceSetup models={models} />
         </PrefCard>
       </PrefGroup>
 
