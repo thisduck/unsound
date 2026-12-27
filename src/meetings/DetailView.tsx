@@ -271,7 +271,8 @@ export function DetailView(p: Props) {
   const marks = m.marks ?? [];
   const summaryText = p.liveSummary ?? m.summary;
   const visibleTasks = p.tasks.filter((t) => t.status !== "dismissed" || t.error);
-  const canWrite = !!p.llmId && m.segments.length > 0 && !p.work;
+  const running = p.work?.state === "finishing" || p.work?.state === "complete";
+  const canWrite = !!p.llmId && m.segments.length > 0 && (!p.work || p.work.state === "complete");
   const canRedetect = p.diarizeReady && !!m.hasAudio && m.segments.length > 0;
   const canRetranscribe = !!m.hasAudio && !p.work && (p.sttModels?.length ?? 0) > 0;
   const canPolish = !!p.llmId && m.segments.length > 0 && !p.work;
@@ -341,14 +342,14 @@ export function DetailView(p: Props) {
   const summaryTab = (
     <>
       {p.work && (
-        <div className={"alert " + (p.work.state === "finishing" ? "" : "danger")} role="status">
-          {p.work.state === "finishing" ? <Spinner /> : <Icon name="alert" />}
+        <div className={"alert " + (running ? "" : "danger")} role="status">
+          {running ? <Spinner /> : <Icon name="alert" />}
           <span className="alert-body">
-            {p.work.state === "finishing"
-              ? `Finishing the transcript${p.work.pending ? ` · ${p.work.pending} part${p.work.pending === 1 ? "" : "s"} left` : ""}. The summary is written when it's done.`
-              : "Transcription stopped. Your audio is saved."}
+            {p.work.state === "complete" ? p.work.stage : (p.work.state === "finishing"
+              ? `${p.work.stage || "Finishing the transcript"}${p.work.pending ? ` · ${p.work.pending} part${p.work.pending === 1 ? "" : "s"} left` : ""}. The summary is written when it's done.`
+              : p.work.stage || (p.work.state === "paused" ? "Transcription paused." : "Transcription stopped. Your audio is saved."))}
           </span>
-          {p.work.state !== "finishing" && p.onRetryWork && (
+          {!running && p.onRetryWork && (
             <div className="alert-actions"><button className="btn btn-secondary btn-sm" onClick={p.onRetryWork}>Try again</button></div>
           )}
         </div>

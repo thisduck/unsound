@@ -132,6 +132,21 @@ async function mount(t) {
   };
 }
 
+test("a saved transcript can produce notes while optional work continues", async (t) => {
+  const h = await mount(t);
+  await h.click();
+  const id = h.starts[0];
+  await h.click();
+  const stage = "Polishing transcript · batch 17";
+  h.rows.set(id, { meetingId: id, state: "complete", stage, pending: 0 });
+  await act(async () => h.poll());
+  assert.equal(h.view("DetailView").props.work.stage, stage);
+  assert.ok(h.jobs.has(id));
+  await h.completeTranscript(id);
+  assert.equal(h.view("DetailView").props.work, undefined);
+  await h.finishSummary(id);
+});
+
 test("dismissed recovery stays hidden after reopening Meetings", async (t) => {
   const storage = new Map();
   t.mock.method(localStorage, "getItem", key => storage.get(key) ?? null);

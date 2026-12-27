@@ -270,6 +270,7 @@ export interface Meeting {
 export interface MeetingWork {
   meetingId: string;
   state: "recording" | "finishing" | "paused" | "error" | "complete";
+  stage?: string;
   error: string;
   warning: string;
   micSamples: number;

@@ -61,11 +61,12 @@ export function ListView({ meetings, onOpen, llmId, idle, query, askToken, onCle
   const status = (m: Meeting) => {
     const w = work.find((x) => x.meetingId === m.id);
     if (w?.recording) return <span className="badge danger">Recording</span>;
+    if (w?.state === "complete" && w.stage) return <><Spinner /><span>{w.stage}</span></>;
     if (w && w.state === "finishing") {
       return (
         <>
           <Spinner />
-          <span>Finishing transcript</span>
+          <span>{w.stage || "Finishing transcript"}</span>
           <button className="btn btn-quiet btn-sm" onClick={(e) => { e.stopPropagation(); onPause(m.id); }}>Pause</button>
         </>
       );

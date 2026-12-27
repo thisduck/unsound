@@ -31,8 +31,8 @@ function Elapsed({ since }: { since: string }) {
 function workLabel(w: MeetingWork): string {
   if (w.state === "finishing") return w.pending > 0 ? `Finishing transcript · ${w.pending} part${w.pending === 1 ? "" : "s"} left` : "Finishing transcript";
   if (w.state === "paused") return "Transcription paused. Your audio is saved.";
-  if (w.state === "error") return "Transcription stopped. Your audio is saved.";
-  if (w.state === "complete") return "Transcript recovered";
+  if (w.state === "error") return w.stage || "Transcription stopped. Your audio is saved.";
+  if (w.state === "complete") return "Transcript saved";
   return "Recording";
 }
 
@@ -249,11 +249,11 @@ export function Meetings({ stt, llm, language, models, onModelsChanged, onActiva
         if (!mounted) return;
         setWork(rows);
         const selectedId = selectedIdRef.current;
-        if (selectedId && rows.some((r) => r.meetingId === selectedId && (r.state === "finishing" || (r.state === "complete" && previousStates.get(r.meetingId) !== "complete")))) {
+        if (selectedId && rows.some((r) => r.meetingId === selectedId && (r.state === "finishing" || (r.state === "complete" && previousStates.get(r.meetingId) !== (r.stage || "complete"))))) {
           const m = await api.getMeeting(selectedId);
           if (mounted && m) setSelected((cur) => cur?.id === m.id ? m : cur);
         }
-        previousStates = new Map(rows.map((r) => [r.meetingId, r.state]));
+        previousStates = new Map(rows.map((r) => [r.meetingId, r.stage || r.state]));
         const id = liveIdRef.current;
         const current = rows.find((r) => r.meetingId === id);
         if (id && phaseRef.current === "recording" && current && !current.recording) {
@@ -643,7 +643,7 @@ export function Meetings({ stt, llm, language, models, onModelsChanged, onActiva
           defaultSttId={meetStt?.id}
           onWorkChanged={refreshWork}
           focusMs={focusMs}
-          work={work.find((w) => w.meetingId === selected.id && w.state !== "complete")}
+          work={work.find((w) => w.meetingId === selected.id && (w.state !== "complete" || !!w.stage))}
           onRetryWork={() => retryWork(selected.id)}
         />
       </div>

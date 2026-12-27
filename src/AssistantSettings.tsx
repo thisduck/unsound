@@ -1169,8 +1169,8 @@ export function MeetingsSection({ models, onError }: { models: ModelInfo[]; onEr
             }}
           />
           <PrefCheck
-            label="Polish transcript after meeting"
-            desc="Runs a fast local LLM pass to fix attendee names, glossary terms, punctuation, and spelled-out numbers without paraphrasing."
+            label="Polish meeting transcripts"
+            desc="A local model corrects names, glossary terms, punctuation and numbers in batches during and after recording."
             checked={s.polishTranscript ?? true}
             onChange={(v) => save({ ...s, polishTranscript: v })}
           />
