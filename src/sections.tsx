@@ -548,22 +548,29 @@ export function DictionarySection({ onError }: { onError: (msg: string | null) =
   const { confirm, dialog } = useConfirm();
   const id = useId();
 
-  const load = () => api.getSettings().then((s) => setEntries(s.dictionary));
+  const [learning, setLearning] = useState(false);
+  const [learned, setLearned] = useState<DictEntry[]>([]);
+  const load = () => api.getSettings().then((s) => {
+    setEntries(s.dictionary);
+    setLearned(s.learned ?? []);
+    setLearning(s.learnEdits);
+  }).catch((e) => onError(String(e)));
   useEffect(() => {
     load();
+    const sub = on.settingsChanged(load);
+    return () => { void sub.then((off) => off()); };
   }, []);
 
-  const remove = (i: number) =>
+  const remove = (from: string, automatic: boolean) =>
     confirm({
-      title: `Remove “${entries[i].from}”?`,
+      title: `Remove “${from}”?`,
       description: "unsound stops correcting it.",
       confirm: "Remove",
       danger: true,
       onConfirm: () => {
-        const next = entries.filter((_, j) => j !== i);
         return api
-          .setDictionary(next)
-          .then(() => setEntries(next))
+          .removeCorrection(from, automatic)
+          .then(load)
           .catch((e) => onError(String(e)));
       },
     });
@@ -583,13 +590,22 @@ export function DictionarySection({ onError }: { onError: (msg: string | null) =
 
   return (
     <PrefCard>
-      {entries.length === 0 && (
+      {navigator.platform.startsWith("Mac") && (
+        <PrefCheck
+          label="Learn from my edits"
+          desc="After local cleanup, check only the text just typed in a supported field for up to 15 seconds. Save repeated corrections on this Mac. Turning this off keeps saved entries."
+          checked={learning}
+          onChange={(enabled) => void api.setLearning(enabled).then(load).catch((e) => onError(String(e)))}
+        />
+      )}
+      {entries.length + learned.length === 0 && (
         <div className="pref-empty">
           No corrections yet. Click a word in any transcript to correct it, and it's added here.
         </div>
       )}
-      {entries.map((e, i) => (
+      {[...entries, ...learned].map((e, i) => (
         <PrefRow
+          desc={i >= entries.length ? "Learned locally" : undefined}
           key={`${e.from}-${i}`}
           label={
             <span className="dict-pair">
@@ -599,7 +615,7 @@ export function DictionarySection({ onError }: { onError: (msg: string | null) =
             </span>
           }
         >
-          <button className="btn btn-quiet btn-sm" aria-label={`Remove ${e.from}`} onClick={() => remove(i)}>
+          <button className="btn btn-quiet btn-sm" aria-label={`Remove ${e.from}`} onClick={() => remove(e.from, i >= entries.length)}>
             Remove
           </button>
         </PrefRow>

@@ -222,6 +222,10 @@ pub fn start_recording(
     device_name: String,
     owner: Owner,
 ) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if owner == Owner::Dictation {
+        crate::personal::cancel();
+    }
     // Wait for any previous dictation stream to finish tearing down on
     // CoreAudio before opening a fresh one.
     if let Some(prev) = state.closing.lock().unwrap().take() {

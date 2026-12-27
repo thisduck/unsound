@@ -168,6 +168,8 @@ export interface Settings {
   styles: Style[];
   defaultStyle: string;
   dictionary: DictEntry[];
+  learnEdits: boolean;
+  learned: DictEntry[];
   commandKeys: string[];
   assistant: AssistantSettings;
   meetings: MeetingSettings;
@@ -433,7 +435,8 @@ export const api = {
   /// Press Return in `target`, if it is still the front app.
   pressReturn: (target: string) => invoke<void>("press_return", { target }),
   addCorrection: (from: string, to: string) => invoke<void>("add_correction", { from, to }),
-  setDictionary: (entries: DictEntry[]) => invoke<void>("set_dictionary", { entries }),
+  setLearning: (enabled: boolean) => invoke<void>("set_learning", { enabled }),
+  removeCorrection: (from: string, learned: boolean) => invoke<void>("remove_correction", { from, learned }),
   permissionStatus: () => invoke<PermissionStatus>("permission_status"),
   startShortcutCapture: () => invoke<boolean>("start_shortcut_capture"),
   cancelShortcutCapture: () => invoke<void>("cancel_shortcut_capture"),

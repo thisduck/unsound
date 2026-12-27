@@ -409,7 +409,7 @@ function DictationPane({
         <StylesSection onError={onError} />
       </PrefGroup>
 
-      <PrefGroup title="Dictionary" hint="Names and words unsound should get right. Used by both models.">
+      <PrefGroup title="Dictionary" hint="Words and phrases to correct during dictation.">
         <DictionarySection onError={onError} />
       </PrefGroup>
 

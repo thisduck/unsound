@@ -13,6 +13,12 @@ mod ax;
 mod brain;
 mod browser_meeting;
 mod cloud;
+mod corrections;
+mod guard;
+#[cfg(target_os = "macos")]
+mod learning;
+#[cfg(target_os = "macos")]
+mod personal;
 mod deliver;
 pub mod detect;
 pub mod echo;
@@ -489,6 +495,52 @@ fn cleanup_config_key(
     )
 }
 
+// Both the editor and shortcut must validate even a completed speculative draft.
+#[allow(clippy::too_many_arguments)]
+fn final_cleanup(
+    app: &AppHandle,
+    model: &llm::Model,
+    system_prompt: &str,
+    raw: &str,
+    style: Option<&settings::Style>,
+    target_lang: Option<&str>,
+    transliterate: bool,
+    take_id: Option<&str>,
+    config_key: &str,
+    mut stream: impl FnMut(&str),
+) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let mut settings = settings::load(app);
+    if matches!(model, llm::Model::Local(_)) {
+        settings.dictionary.append(&mut settings.learned);
+    }
+    let text = corrections::apply(raw, &settings.dictionary);
+    let draft = take_id
+        .and_then(|id| state.pending_precleans.take(id))
+        .and_then(|slot| slot.settle())
+        .filter(|p| p.config_key == config_key && text == raw);
+    let buffer = target_lang.is_none() && !transliterate && guard::risky(&text);
+    let mut emit = |chunk: &str| {
+        let _ = app.emit("llm-token", serde_json::json!({ "takeId": take_id, "chunk": chunk }));
+        stream(chunk);
+    };
+    let complete = draft.as_ref().filter(|p| p.complete && p.raw == text);
+    let cleaned = if let Some(p) = complete {
+        p.cleaned.clone()
+    } else {
+        llm::cleanup(
+            &mut |chunk| if !buffer { emit(chunk) },
+            &state.llm, model, system_prompt, &text, style, target_lang, transliterate,
+            draft.as_ref().map(|p| p.cleaned.as_str()), None,
+        )?
+    };
+    let result = if buffer { guard::validate(&text, cleaned) } else { cleaned };
+    if buffer || complete.is_some() {
+        emit(&result);
+    }
+    Ok(result)
+}
+
 #[tauri::command]
 async fn cleanup_text(
     app: AppHandle,
@@ -506,31 +558,9 @@ async fn cleanup_text(
     let config_key = cleanup_config_key(&model_id, &system_prompt, style.as_ref(), target_lang.as_deref(), transliterate);
     let emitter = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        let preclean = take_id
-            .as_deref()
-            .and_then(|id| state.pending_precleans.take(id))
-            .and_then(|slot| slot.settle())
-            .filter(|p| p.config_key == config_key);
-        if let Some(p) = preclean.as_ref().filter(|p| p.complete && p.raw == text) {
-            let _ = app.emit("llm-token", serde_json::json!({ "takeId": take_id, "chunk": &p.cleaned }));
-            return Ok(p.cleaned.clone());
-        }
-        let prior = preclean.as_ref().map(|p| p.cleaned.as_str());
-        let emit = &mut |t: &str| {
-            let _ = app.emit("llm-token", serde_json::json!({ "takeId": take_id, "chunk": t }));
-        };
-        llm::cleanup(
-            emit,
-            &state.llm,
-            &model,
-            &system_prompt,
-            &text,
-            style.as_ref(),
-            target_lang.as_deref(),
-            transliterate,
-            prior,
-            None,
+        final_cleanup(
+            &app, &model, &system_prompt, &text, style.as_ref(),
+            target_lang.as_deref(), transliterate, take_id.as_deref(), &config_key, |_| {},
         )
     })
     .await
@@ -577,38 +607,29 @@ async fn cleanup_and_deliver(
     let target = frontapp::frontmost_app();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let preclean = take_id
-            .as_deref()
-            .and_then(|id| state.pending_precleans.take(id))
-            .and_then(|slot| slot.settle())
-            .filter(|p| p.config_key == config_key);
-        if let Some(p) = preclean.as_ref().filter(|p| p.complete && p.raw == text) {
-            let _ = app.emit("llm-token", serde_json::json!({ "takeId": take_id, "chunk": &p.cleaned }));
-            let _ = app.emit("llm-done", true);
-            *state.last_output.lock().unwrap() = p.cleaned.clone();
-            let err = deliver::deliver_text(&app, &p.cleaned).err();
-            return Ok(Delivery {
-                refined: Some(p.cleaned.clone()),
-                target: target.unwrap_or_default(),
-                error: err,
-            });
-        }
-        let prior = preclean.as_ref().map(|p| p.cleaned.as_str());
+        #[cfg(target_os = "macos")]
+        let mut watch = {
+            personal::cancel();
+            let generation = personal::generation();
+            (matches!(model, llm::Model::Local(_)) && target_lang.is_none() && !transliterate
+                && target.is_some() && settings::load(&app).learn_edits)
+                .then_some(generation)
+        };
+        #[cfg(target_os = "macos")]
+        let mut observation = None;
         let mut typer = deliver::StreamTyper::start(&app, target.clone());
-        let result = llm::cleanup(
-            &mut |chunk: &str| {
-                let _ = app.emit("llm-token", serde_json::json!({ "takeId": take_id, "chunk": chunk }));
+        let result = final_cleanup(
+            &app, &model, &system_prompt, &text, style.as_ref(),
+            target_lang.as_deref(), transliterate, take_id.as_deref(), &config_key, |chunk| {
+                // Capture the insertion point immediately before the first keystroke.
+                #[cfg(target_os = "macos")]
+                if let Some(generation) = watch.take() {
+                    if generation == personal::generation() && frontapp::frontmost_app() == target {
+                        observation = learning::start().map(|w| (generation, w));
+                    }
+                }
                 typer.push(chunk);
             },
-            &state.llm,
-            &model,
-            &system_prompt,
-            &text,
-            style.as_ref(),
-            target_lang.as_deref(),
-            transliterate,
-            prior,
-            None,
         );
         let _ = app.emit("llm-done", result.is_ok());
         let target = target.unwrap_or_default();
@@ -616,16 +637,21 @@ async fn cleanup_and_deliver(
             Ok(refined) => {
                 *state.last_output.lock().unwrap() = refined.clone();
                 let typed = typer.finish(&refined);
+                #[cfg(target_os = "macos")]
+                if let Some((generation, watch)) = observation.filter(|_| typed.stopped.is_none() && !typed.text.is_empty()) {
+                    personal::observe(&app, watch, &typed.text, generation);
+                }
                 Delivery { refined: Some(refined), target, error: typed.stopped }
             }
             Err(e) => {
                 let typed = typer.abort();
-                let error = if typed.text.is_empty() {
+                let error = if typed.text.is_empty() && typed.stopped.is_none()
+                    && frontapp::frontmost_app().unwrap_or_default() == target {
                     deliver::deliver_text(&app, &text)?;
                     *state.last_output.lock().unwrap() = text.clone();
                     format!("Cleanup failed, so the transcript was typed as heard: {e}")
                 } else {
-                    format!("Cleanup failed partway, so only part of the text was typed: {e}")
+                    format!("Cleanup failed and typing stopped: {e}")
                 };
                 Delivery { refined: None, target, error: Some(typed.stopped.unwrap_or(error)) }
             }
@@ -726,6 +752,7 @@ fn add_correction(app: AppHandle, from: String, to: String) -> Result<(), String
         return Err("correction needs a word and a different replacement".into());
     }
     let mut s = settings::load(&app);
+    s.learned.retain(|e| e.from.to_lowercase() != from.to_lowercase());
     s.dictionary.retain(|e| e.from.to_lowercase() != from.to_lowercase());
     s.dictionary.push(settings::DictEntry { from, to });
     settings::save(&app, &s)?;
@@ -734,9 +761,21 @@ fn add_correction(app: AppHandle, from: String, to: String) -> Result<(), String
 }
 
 #[tauri::command]
-fn set_dictionary(app: AppHandle, entries: Vec<settings::DictEntry>) -> Result<(), String> {
+fn set_learning(app: AppHandle, enabled: bool) -> Result<(), String> {
     let mut s = settings::load(&app);
-    s.dictionary = entries;
+    s.learn_edits = enabled;
+    settings::save(&app, &s)?;
+    #[cfg(target_os = "macos")]
+    personal::reset();
+    let _ = app.emit("settings-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn remove_correction(app: AppHandle, from: String, learned: bool) -> Result<(), String> {
+    let mut s = settings::load(&app);
+    let entries = if learned { &mut s.learned } else { &mut s.dictionary };
+    entries.retain(|entry| entry.from != from);
     settings::save(&app, &s)?;
     let _ = app.emit("settings-changed", ());
     Ok(())
@@ -1881,7 +1920,8 @@ pub fn run() {
             set_shortcuts,
             set_styles,
             add_correction,
-            set_dictionary,
+            set_learning,
+            remove_correction,
             start_shortcut_capture,
             cancel_shortcut_capture,
             set_overlay,

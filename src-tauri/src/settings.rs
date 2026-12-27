@@ -227,6 +227,9 @@ pub struct Settings {
     pub default_style: String,
     /// Personal dictionary built from the user's corrections.
     pub dictionary: Vec<DictEntry>,
+    pub learn_edits: bool,
+    /// Kept separate so inferred phrases never enter cloud vocabulary prompts.
+    pub learned: Vec<DictEntry>,
     /// Hold to speak a request to the assistant (during a meeting, or any time).
     pub command_keys: Vec<String>,
     pub assistant: AssistantSettings,
@@ -242,6 +245,8 @@ impl Default for Settings {
             styles: vec![],
             default_style: String::new(),
             dictionary: vec![],
+            learn_edits: false,
+            learned: vec![],
             command_keys: vec![],
             assistant: AssistantSettings::default(),
             meetings: MeetingSettings::default(),
@@ -260,6 +265,8 @@ struct RawSettings {
     styles: Option<Vec<Style>>,
     default_style: Option<String>,
     dictionary: Option<Vec<DictEntry>>,
+    learn_edits: bool,
+    learned: Vec<DictEntry>,
     command_keys: Option<Vec<String>>,
     assistant: Option<AssistantSettings>,
     meetings: Option<MeetingSettings>,
@@ -272,9 +279,11 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 pub fn load(app: &AppHandle) -> Settings {
-    let raw: Option<RawSettings> = settings_path(app)
-        .ok()
-        .and_then(|p| fs::read_to_string(p).ok())
+    settings_path(app).map(read_settings).unwrap_or_default()
+}
+
+fn read_settings(path: PathBuf) -> Settings {
+    let raw: Option<RawSettings> = fs::read_to_string(path).ok()
         .and_then(|data| serde_json::from_str(&data).ok());
     let Some(raw) = raw else {
         return Settings::default();
@@ -291,6 +300,8 @@ pub fn load(app: &AppHandle) -> Settings {
         styles: raw.styles.unwrap_or_default(),
         default_style: raw.default_style.unwrap_or_default(),
         dictionary: raw.dictionary.unwrap_or_default(),
+        learn_edits: raw.learn_edits,
+        learned: raw.learned,
         command_keys: raw.command_keys.unwrap_or_default(),
         assistant: raw.assistant.map(migrate_assistant).unwrap_or_default(),
         meetings: raw.meetings.map(migrate_meetings).unwrap_or_default(),
@@ -312,9 +323,31 @@ fn migrate_assistant(mut a: AssistantSettings) -> AssistantSettings {
 }
 
 pub fn save(app: &AppHandle, settings: &Settings) -> Result<(), String> {
+    write_settings(settings_path(app)?, settings)
+}
+
+fn write_settings(path: PathBuf, settings: &Settings) -> Result<(), String> {
     let data = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    let path = settings_path(app)?;
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(|e| e.to_string())?;
     std::io::Write::write_all(&mut file, data.as_bytes()).map_err(|e| e.to_string())?;
     file.persist(path).map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[test]
+fn dictation_learning_is_opt_in_and_keeps_private_terms_out_of_asr_prompts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    fs::write(&path, r#"{"dictionary":[]}"#).unwrap();
+    let mut settings = read_settings(path.clone());
+    assert!(!settings.learn_edits);
+    settings.learn_edits = true;
+    settings.learned.push(DictEntry { from: "deep seek".into(), to: "DeepSeek".into() });
+    write_settings(path.clone(), &settings).unwrap();
+    let mut saved = read_settings(path.clone());
+    assert!(saved.learn_edits);
+    assert_eq!(crate::corrections::apply("use deep seek", &saved.learned), "use DeepSeek");
+    assert!(crate::glossary::for_settings(&saved).is_none());
+    saved.learned.clear();
+    write_settings(path.clone(), &saved).unwrap();
+    assert!(read_settings(path).learned.is_empty());
 }
