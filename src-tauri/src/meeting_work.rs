@@ -166,7 +166,22 @@ pub fn publish_accuracy(db: &Db, id: &str) -> Result<(), String> {
         [id],
         |r| r.get(0),
     ).map_err(|e| e.to_string())?;
-    if has_text {
+    // Accuracy results can have different line boundaries and speaker IDs.
+    // Never guess how a correction maps onto a replacement transcript.
+    let corrected: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM segments WHERE meeting_id=?1
+                       AND (corrected=1 OR speaker LIKE 'manual:%'))
+             OR EXISTS(SELECT 1 FROM speaker_names WHERE meeting_id=?1
+                       AND source='user' AND speaker!='me')",
+        [id],
+        |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if has_text && corrected {
+        tx.execute(
+            "UPDATE meeting_work SET warning=trim(warning || ' Kept your edited transcript instead of replacing it with the accuracy pass.') WHERE meeting_id=?1",
+            [id],
+        ).map_err(|e| e.to_string())?;
+    } else if has_text {
         clear_transcript(&tx, id)?;
         tx.execute(
             "INSERT INTO segments(meeting_id,speaker,source,start_ms,end_ms,text,words)
@@ -692,6 +707,36 @@ mod reliability_tests {
         let meeting = store::get_meeting(&db, "m").unwrap().unwrap();
         assert_eq!(meeting.segments.len(), 1);
         assert_eq!(meeting.segments[0].text, "staged");
+    }
+
+    #[test]
+    fn accuracy_preserves_user_corrections_across_restart() {
+        for speaker in [false, true] {
+            let (dir, db) = fixture();
+            store::add_segments(&db, "m", &[segment("original")]).unwrap();
+            let id = store::get_meeting(&db, "m").unwrap().unwrap().segments[0].id;
+            if speaker {
+                store::correct_speaker(&db, "m", id, None, "Sam", false).unwrap();
+            }
+            begin_accuracy(&db, "m", "accuracy-model", None, "").unwrap();
+            enqueue(&db, "m", "system", "them", 0, 16_000, false).unwrap();
+            let job = next(&db, "m").unwrap().unwrap();
+            complete(&db, "m", job.id, &[segment("replacement")]).unwrap();
+            if !speaker {
+                store::update_segment_text(&db, id, "correction").unwrap();
+            }
+            drop(db);
+            let db = store::open_path(&dir.path().join("db")).unwrap();
+            publish_accuracy(&db, "m").unwrap();
+            assert!(!is_accuracy(&db, "m").unwrap());
+            let m = store::get_meeting(&db, "m").unwrap().unwrap();
+            assert_eq!(m.segments[0].id, id);
+            if speaker {
+                assert_eq!(m.speaker_names[&m.segments[0].speaker], "Sam");
+            } else {
+                assert_eq!(m.segments[0].text, "correction");
+            }
+        }
     }
 
     #[test]

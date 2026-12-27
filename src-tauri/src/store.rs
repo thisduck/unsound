@@ -542,6 +542,11 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             );
             PRAGMA user_version=10; COMMIT;")?;
     }
+    if version < 11 {
+        conn.execute_batch("BEGIN;
+            ALTER TABLE segments ADD COLUMN corrected INTEGER NOT NULL DEFAULT 0;
+            PRAGMA user_version=11; COMMIT;")?;
+    }
 
     Ok(())
 }
@@ -993,7 +998,7 @@ pub fn speaker_spans(db: &Db, meeting_id: &str) -> Result<Vec<(String, i64, i64)
 pub fn update_segment_text(db: &Db, segment_id: i64, text: &str) -> Result<(), String> {
     let conn = db.0.lock().unwrap();
     conn.execute(
-        "UPDATE segments SET text = ?2, polished = 1 WHERE id = ?1",
+        "UPDATE segments SET text = ?2, polished = 1, corrected = 1 WHERE id = ?1",
         params![segment_id, text],
     )
     .map_err(|e| e.to_string())?;
@@ -1006,7 +1011,7 @@ pub fn update_segment_speakers(db: &Db, updates: &[(i64, String)]) -> Result<(),
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     for (id, speaker) in updates {
         tx.execute(
-            "UPDATE segments SET speaker = ?2 WHERE id = ?1 AND speaker NOT LIKE 'manual:%'",
+            "UPDATE segments SET speaker = ?2 WHERE id = ?1 AND corrected = 0 AND speaker NOT LIKE 'manual:%'",
             params![id, speaker],
         )
         .map_err(|e| e.to_string())?;
@@ -1028,7 +1033,7 @@ pub fn apply_speaker_splits(
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     for (id, speaker) in relabels {
         tx.execute(
-            "UPDATE segments SET speaker = ?2 WHERE id = ?1 AND meeting_id = ?3 AND speaker NOT LIKE 'manual:%'",
+            "UPDATE segments SET speaker = ?2 WHERE id = ?1 AND meeting_id = ?3 AND corrected = 0 AND speaker NOT LIKE 'manual:%'",
             params![id, speaker, meeting_id],
         )
         .map_err(|e| e.to_string())?;
@@ -1039,7 +1044,7 @@ pub fn apply_speaker_splits(
         }
         let deleted = tx
             .execute(
-                "DELETE FROM segments WHERE id = ?1 AND meeting_id = ?2 AND text = ?3 AND speaker NOT LIKE 'manual:%'",
+                "DELETE FROM segments WHERE id = ?1 AND meeting_id = ?2 AND text = ?3 AND corrected = 0 AND speaker NOT LIKE 'manual:%'",
                 params![old_id, meeting_id, original],
             )
             .map_err(|e| e.to_string())?;
@@ -1122,7 +1127,7 @@ pub fn merge_speakers(
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let changed = tx
         .execute(
-            "UPDATE segments SET speaker = ?3 WHERE meeting_id = ?1 AND speaker = ?2",
+            "UPDATE segments SET speaker = ?3, corrected = 1 WHERE meeting_id = ?1 AND speaker = ?2",
             params![meeting_id, from_speaker, into_speaker],
         )
         .map_err(|e| e.to_string())?;
@@ -1961,6 +1966,7 @@ mod tests {
             conn.execute_batch(
                 "DROP TABLE meeting_enrichment;
                  DROP TABLE accuracy_segments;
+                 ALTER TABLE segments DROP COLUMN corrected;
                  ALTER TABLE segments DROP COLUMN polished;
                  ALTER TABLE meeting_work DROP COLUMN accuracy;
                  ALTER TABLE meetings DROP COLUMN participants;
@@ -1974,7 +1980,7 @@ mod tests {
         }
         let db = open_path(&path).unwrap();
         let version: i64 = db.0.lock().unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         let accuracy: bool = db.0.lock().unwrap().query_row(
             "SELECT accuracy FROM meeting_work WHERE meeting_id='m'", [], |r| r.get(0),
         ).unwrap();
