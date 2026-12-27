@@ -519,9 +519,15 @@ pub fn hand_over_to_dictation(state: &AudioState) -> bool {
 /// arrived audio so neither live polls nor `stop_recording` re-process the
 /// recording from sample zero. Empty when not recording.
 pub fn snapshot_16k(state: &AudioState) -> Vec<f32> {
+    snapshot_from(state, 0)
+}
+
+/// Copy only the unprocessed suffix for the live worker.
+pub fn snapshot_from(state: &AudioState, from: usize) -> Vec<f32> {
     // Dictating during a meeting: the take is just the tapped slice.
     if let Some(tap) = *state.dictation_tap.lock().unwrap() {
-        return tap_snapshot(state, tap);
+        let samples = tap_snapshot(state, tap);
+        return if from == 0 { samples } else { samples.get(from..).unwrap_or_default().to_vec() };
     }
     let mut active = state.active.lock().unwrap();
     let Some(rec) = active.as_mut() else {
@@ -529,7 +535,7 @@ pub fn snapshot_16k(state: &AudioState) -> Vec<f32> {
     };
     let newly_resampled = drain_recording(rec);
     rec.resampled_16k.extend_from_slice(&newly_resampled);
-    rec.resampled_16k.clone()
+    rec.resampled_16k.get(from..).unwrap_or_default().to_vec()
 }
 
 /// Normal minimum time to keep the mic open after a non-cancelled dictation stop so

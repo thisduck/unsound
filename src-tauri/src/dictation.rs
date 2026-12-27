@@ -236,38 +236,41 @@ impl Stretches {
     }
 }
 
-/// Where the stretch starting at `from` ends: in the middle of the first pause
-/// of `PAUSE_MS` of true silence after at least `min_secs` of audio holding speech.
-fn next_cut_min(samples: &[f32], from: usize, min_secs: f32) -> Option<usize> {
-    let rate = audio::WHISPER_SAMPLE_RATE as usize;
-    let pause_frames = PAUSE_MS * rate / 1000 / VOICED_FRAME;
-    let min_len = (min_secs * rate as f32) as usize;
-    let mut quiet = 0;
-    let mut voiced = false;
-    for (i, frame) in samples.get(from..)?.chunks_exact(VOICED_FRAME).enumerate() {
-        let rms = frame_ac_rms(frame);
-        if rms >= VOICED_RMS {
-            voiced = true;
-            quiet = 0;
-            continue;
+/// Scan each complete frame once. A partial frame stays in the recording
+/// and is included again at the next poll.
+#[derive(Default)]
+struct PauseScan {
+    cursor: usize,
+    quiet: usize,
+    voiced: bool,
+}
+
+impl PauseScan {
+    fn advance(&mut self, fresh: &[f32], from: usize, min_secs: f32) -> Option<usize> {
+        let rate = audio::WHISPER_SAMPLE_RATE as usize;
+        let pause_frames = PAUSE_MS * rate / 1000 / VOICED_FRAME;
+        let min_len = (min_secs * rate as f32) as usize;
+        for frame in fresh.chunks_exact(VOICED_FRAME) {
+            self.cursor += VOICED_FRAME;
+            let rms = frame_ac_rms(frame);
+            self.voiced |= rms >= VOICED_RMS;
+            if rms >= PAUSE_QUIET_RMS {
+                self.quiet = 0;
+                continue;
+            }
+            self.quiet += 1;
+            let pause_start = self.cursor - self.quiet * VOICED_FRAME;
+            if self.quiet == pause_frames && self.voiced && pause_start >= from + min_len {
+                return Some(pause_start + pause_frames * VOICED_FRAME / 2);
+            }
         }
-        if rms >= PAUSE_QUIET_RMS {
-            // Soft speech (e.g. unstressed "what", "the", "to"): not silence.
-            quiet = 0;
-            continue;
-        }
-        quiet += 1;
-        let pause_start = from + (i + 1 - quiet) * VOICED_FRAME;
-        if quiet == pause_frames && voiced && pause_start - from >= min_len {
-            return Some(pause_start + pause_frames * VOICED_FRAME / 2);
-        }
+        None
     }
-    None
 }
 
 #[cfg(test)]
 fn next_cut(samples: &[f32], from: usize) -> Option<usize> {
-    next_cut_min(samples, from, MIN_STRETCH_SECS)
+    PauseScan { cursor: from, ..Default::default() }.advance(samples.get(from..)?, from, MIN_STRETCH_SECS)
 }
 
 #[derive(Default)]
@@ -413,6 +416,7 @@ fn run_live(
     let mut next_detect = Instant::now();
     let mut next_caption = Instant::now() + Duration::from_millis(CAPTION_GAP_MS);
     let mut next_cut_check = Instant::now();
+    let mut scan = PauseScan::default();
     while !stop.load(Ordering::Relaxed) && (!matches!(captions, Captions::Off) || detect_with.is_some()) {
         std::thread::sleep(Duration::from_millis(TICK_MS));
         if stop.load(Ordering::Relaxed) { break; }
@@ -457,7 +461,7 @@ fn run_live(
         let settled = language.is_some() || !could_detect;
         if let Some(stretches) = stretches.as_ref().filter(|_| settled && now >= next_cut_check) {
             next_cut_check = now + Duration::from_millis(CUT_POLL_MS);
-            let samples = audio::snapshot_16k(&st.audio);
+            let fresh = audio::snapshot_from(&st.audio, scan.cursor);
             // Only this thread moves the cut, so it can't change before `begin`.
             let from = stretches.cut();
             let min_secs = if matches!(engine, asr::Engine::Parakeet(_)) {
@@ -465,8 +469,12 @@ fn run_live(
             } else {
                 MIN_STRETCH_SECS
             };
-            if let Some(end) = next_cut_min(&samples, from, min_secs).filter(|_| stretches.begin().is_some()) {
-                let text = asr::transcribe_text(asr::Caches::of(&st), engine, &samples[from..end], language.as_deref(), prompt);
+            if let Some(end) = scan.advance(&fresh, from, min_secs) {
+                let samples = audio::snapshot_from(&st.audio, from);
+                let Some(segment) = samples.get(..end - from) else { continue };
+                if stretches.begin().is_none() { continue; }
+                scan = PauseScan { cursor: end, ..Default::default() };
+                let text = asr::transcribe_text(asr::Caches::of(&st), engine, segment, language.as_deref(), prompt);
                 let ok = text.is_ok();
                 stretches.land(end, text);
                 // Show the landed stretch right away instead of waiting for the next caption poll.
@@ -508,10 +516,10 @@ fn run_live(
         }
         if now < next_caption { continue; }
         next_caption = now + Duration::from_millis(CAPTION_GAP_MS);
-        let samples = audio::snapshot_16k(&st.audio);
         // Only the audio after the last stretch is new; the rest is settled.
         let (cut, heard) = stretches.as_ref().map_or((0, String::new()), |s| (s.cut(), s.text()));
-        let tail = samples.get(cut..).unwrap_or_default();
+        let samples = audio::snapshot_from(&st.audio, cut);
+        let tail = samples.as_slice();
         if tail.len() < 1600 || !crate::audio_prep::has_speech_energy(tail) {
             continue;
         }
@@ -677,6 +685,11 @@ mod tests {
         // A long pause before 6 s of audio is skipped; the pause after 7 s cuts cleanly.
         let take = [speech(3.0), quiet(0.9), speech(3.1), quiet(1.0), speech(2.0)].concat();
         let cut = next_cut(&take, 0).expect("a pause after 7 s");
+        let mut scan = PauseScan::default();
+        let streamed = (0..take.len()).step_by(997).find_map(|end| {
+            scan.advance(&take[scan.cursor..end], 0, MIN_STRETCH_SECS)
+        });
+        assert_eq!(streamed, Some(cut));
         let pause = (7.0 * 16_000.0) as usize..(8.0 * 16_000.0) as usize;
         assert!(pause.contains(&cut), "cut {cut} outside the pause {pause:?}");
         // Generous silence is left on both sides of the cut, so no word is split.
