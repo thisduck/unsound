@@ -532,7 +532,7 @@ pub fn snapshot_16k(state: &AudioState) -> Vec<f32> {
     rec.resampled_16k.clone()
 }
 
-/// Minimum time to keep the mic open after a non-cancelled dictation stop so
+/// Normal minimum time to keep the mic open after a non-cancelled dictation stop so
 /// CoreAudio's in-flight hardware/HAL buffer and the user's release syllable
 /// arrive before the callback stops.
 const STOP_TAIL_MIN: std::time::Duration = std::time::Duration::from_millis(180);
@@ -551,7 +551,7 @@ pub fn wait_for_trailing_audio(state: &AudioState) {
     wait_for_trailing_audio_with(state, STOP_TAIL_MIN, STOP_TAIL_MAX, STOP_TAIL_POLL);
 }
 
-fn trailing_audio_snapshot(state: &AudioState) -> Option<(usize, usize, f32)> {
+fn trailing_audio_snapshot(state: &AudioState, release: Option<usize>) -> Option<(usize, usize, f32, bool)> {
     let active = state.active.lock().unwrap();
     let rec = active.as_ref()?;
     let raw = rec.buffer.lock().unwrap();
@@ -578,7 +578,13 @@ fn trailing_audio_snapshot(state: &AudioState) -> Option<(usize, usize, f32)> {
             / slice.len() as f64;
         var.sqrt() as f32
     };
-    Some((total, window, rms))
+    // Only shorten the hold after 300 ms of silence before release and
+    // a full fresh hardware window afterwards. Check every intervening sample.
+    let silent = rec.owner == Owner::Dictation && window > 0 && release.is_some_and(|start| {
+        start >= rec.base + 3 * window && total >= start + window
+            && crate::stt::is_effectively_silent(&raw[start - rec.base - 3 * window..])
+    });
+    Some((total, window, rms, silent))
 }
 
 fn wait_for_trailing_audio_with(
@@ -599,7 +605,7 @@ fn poll_trailing_audio(
     elapsed: impl Fn() -> std::time::Duration,
     mut wait: impl FnMut(std::time::Duration),
 ) {
-    let Some((start_len, window, _)) = trailing_audio_snapshot(state) else {
+    let Some((start_len, window, _, _)) = trailing_audio_snapshot(state, None) else {
         return;
     };
     loop {
@@ -607,10 +613,10 @@ fn poll_trailing_audio(
             return;
         }
         let elapsed = elapsed();
-        let Some((len, _, rms)) = trailing_audio_snapshot(state) else {
+        let Some((len, _, rms, silent)) = trailing_audio_snapshot(state, Some(start_len)) else {
             return;
         };
-        if elapsed >= max_tail {
+        if elapsed >= max_tail || (silent && elapsed >= std::time::Duration::from_millis(STOP_TAIL_WINDOW_MS as u64)) {
             return;
         }
         // A delayed callback can leave only pre-release silence in the buffer.
@@ -806,6 +812,23 @@ mod reliability_tests {
         assert_eq!(owner(&state), Some(Owner::Dictation));
         assert_eq!(stop_recording(&state).unwrap().sample_count, 800);
         assert_eq!(*state.last_recording.lock().unwrap(), vec![0.5; 800]);
+    }
+
+    #[test]
+    fn early_stop_requires_silence_across_release_and_fresh_audio() {
+        use std::time::Duration;
+        for (before, after, expected_ms) in [(0., 0., 100), (0.01, 0., 180), (0., 0.01, 180)] {
+            let state = AudioState::default();
+            let buffer = disconnected(&state);
+            state.active.lock().unwrap().as_mut().unwrap().owner = Owner::Dictation;
+            buffer.lock().unwrap().extend([before; 4800]);
+            let clock = std::cell::Cell::new(Duration::ZERO);
+            poll_trailing_audio(&state, STOP_TAIL_MIN, STOP_TAIL_MAX, STOP_TAIL_POLL, || clock.get(), |dt| {
+                clock.set(clock.get() + dt);
+                buffer.lock().unwrap().extend([after; 400]);
+            });
+            assert_eq!(clock.get(), Duration::from_millis(expected_ms));
+        }
     }
 
     #[test]
