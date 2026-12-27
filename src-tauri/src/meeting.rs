@@ -3,6 +3,7 @@
 //! ranges from disk; a result and its completion marker commit atomically.
 //! Startup requeues saved ranges that were still inside VAD when the app stopped.
 
+mod enrichment;
 use crate::audio_store::{self, WavWriter};
 use crate::meeting_work;
 use crate::store::{self, Db, Segment};
@@ -53,6 +54,7 @@ enum Job {
 #[derive(Default)]
 pub struct MeetingState {
     active: Mutex<Option<Handle>>,
+    enriching: Mutex<Option<(String, String)>>,
     /// Whether a meeting is currently recording — drives the tray label.
     pub recording: Mutex<bool>,
     worker: Mutex<Option<Worker>>,
@@ -66,6 +68,7 @@ struct Worker {
     id: String,
     cancel: Arc<AtomicBool>,
     progress: Arc<Mutex<Instant>>,
+    pending: i64,
     join: JoinHandle<()>,
 }
 
@@ -323,9 +326,23 @@ pub fn statuses(app: &AppHandle) -> Result<Vec<meeting_work::Status>, String> {
     let mut rows = meeting_work::statuses(&app.state::<Db>())?;
     let st = app.state::<AppState>();
     let active_id = active_meeting(app);
+    let current = st.meeting.enriching.lock().unwrap().clone();
+    let db = app.state::<Db>();
     let faults = st.meeting.faults.lock().unwrap();
     for row in &mut rows {
         row.recording = active_id.as_deref() == Some(&row.meeting_id);
+        if row.state == "complete" || row.recording {
+            if let Some((_, label)) = current.as_ref().filter(|(id, _)| id == &row.meeting_id) {
+                row.stage = label.clone();
+            }
+        } else if matches!(row.state.as_str(), "finishing" | "error") {
+            row.stage = match (meeting_work::is_accuracy(&db, &row.meeting_id)?, row.state.as_str()) {
+                (true, "error") => "Accuracy pass stopped. The previous transcript is available.",
+                (true, _) => "Improving accuracy",
+                (_, "error") => "Transcription stopped. Your audio is saved.",
+                _ => "Transcribing",
+            }.into();
+        }
         if let Some(error) = faults.get(&row.meeting_id) {
             row.error = error.clone();
             row.state = "error".into();
@@ -484,6 +501,7 @@ fn stall_timeout(_app: &AppHandle, _id: &str) -> Duration {
 /// occupy this slot, but cannot spawn an unbounded number of replacement calls.
 /// Capture and stop never join this worker.
 pub fn start_recovery(app: AppHandle) {
+    enrichment::start(app.clone());
     if let Ok(rows) = meeting_work::statuses(&app.state::<Db>()) {
         for row in rows.into_iter().filter(|r| r.state != "complete") {
             app.state::<AppState>().meeting.metrics.begin(&row.meeting_id,true);
@@ -499,6 +517,7 @@ pub fn start_recovery(app: AppHandle) {
         }
     }
     std::thread::spawn(move || {
+        let mut retries = HashMap::new();
         loop {
             let st = app.state::<AppState>();
             let stopped = st
@@ -528,15 +547,30 @@ pub fn start_recovery(app: AppHandle) {
                             "Transcription crashed. Saved audio can be retried.",
                         );
                     }
+                    // A worker may have queued the accuracy pass since this snapshot.
+                    // Never publish from a pre-exit zero-pending count.
+                    continue;
                 }
-                if let Some(w) = slot.as_ref() {
+                if let Some(w) = slot.as_mut() {
+                    // The offline voice detector creates jobs before any can be decoded.
+                    // A rising count here is real progress, just like a committed batch.
+                    if let Some(row) = rows.as_ref().and_then(|rows| rows.iter().find(|r| r.meeting_id == w.id && r.state == "finishing")) {
+                        if row.pending != w.pending {
+                            w.pending = row.pending;
+                            *w.progress.lock().unwrap() = Instant::now();
+                        }
+                    }
                     if !w.cancel.load(Ordering::Relaxed)
                         && w.progress.lock().unwrap().elapsed() > stall_timeout(&app, &w.id)
                     {
                         w.cancel.store(true, Ordering::Relaxed);
-                        fail(&app,&w.id,"Transcription stopped making progress. Recording can continue. Stop recording, then retry; restart the app if the model cannot stop.");
+                        let pending = rows.as_ref().and_then(|rows| rows.iter().find(|r| r.meeting_id == w.id && r.state == "finishing" && r.pending > 0));
+                        if pending.is_none_or(|r| retries.insert(w.id.clone(), r.pending) == Some(r.pending)) {
+                            fail(&app,&w.id,"Transcription stopped making progress. Saved audio can be retried.");
+                        }
                     }
-                } else if let Some(rows) = rows {
+                } else if let Some(mut rows) = rows {
+                    rows.sort_by_key(|row| row.state != "recording");
                     for row in rows {
                         // If SQLite could not persist the error, the in-memory
                         // fault must still prevent an automatic retry loop.
@@ -545,14 +579,14 @@ pub fn start_recovery(app: AppHandle) {
                             continue;
                         }
                         if row.state == "finishing" && row.pending == 0 {
-                            if meeting_work::state(
-                                &app.state::<Db>(),
-                                &row.meeting_id,
-                                "complete",
-                                "",
-                            )
-                            .is_ok()
-                            {
+                            let db = app.state::<Db>();
+                            let result = meeting_work::publish_accuracy(&db, &row.meeting_id)
+                                .and_then(|_| enrichment::ready(&db, &row.meeting_id));
+                            if let Err(e) = &result {
+                                fail(&app, &row.meeting_id, e);
+                            }
+                            if matches!(result, Ok(true)) {
+                                retries.remove(&row.meeting_id);
                                 st.meeting.metrics.complete(&row.meeting_id);
                                 if !cfg!(feature = "automation") {
                                     agent::on_meeting_ended(&app, &row.meeting_id);
@@ -596,6 +630,7 @@ pub fn start_recovery(app: AppHandle) {
                             id,
                             cancel,
                             progress,
+                            pending: row.pending,
                             join,
                         });
                         break;
@@ -1373,6 +1408,10 @@ fn run_transcribe(
         if row.state != "recording" && row.state != "finishing" {
             return Ok(());
         }
+        // Yield offline inference at a durable boundary when a new call starts.
+        if recovering && active_meeting(&app).is_some_and(|id| id != meeting_id) {
+            return Ok(());
+        }
         // At most four disposable previews/commands are in memory. Durable
         // final work is fetched in bounded batches, never as the whole backlog.
         if let Ok(job) = rx.try_recv() {
@@ -1491,11 +1530,10 @@ fn run_transcribe(
                 people.after_batch(&app, &meeting_id);
             }
         } else if row.state == "finishing" {
-            if !recovering && maybe_queue_accuracy_pass(&app, &meeting_id, &model_id, &live) {
-                return Ok(()); // scheduler immediately runs the high-accuracy pass
-            }
             finish_speakers(&app, &mut live);
-            maybe_polish_meeting(&app, &meeting_id);
+            if !recovering && !cancel.load(Ordering::Relaxed) {
+                maybe_queue_accuracy_pass(&app, &meeting_id, &model_id, &live);
+            }
             return Ok(()); // scheduler publishes completion on its next pass
         } else {
             std::thread::sleep(Duration::from_millis(100));
@@ -1650,10 +1688,10 @@ fn process_finals(
     let committed=meeting_work::complete_batch(&db, &live.meeting_id, job_ids, &segs)?;
     if committed {
         append_recent_context(&mut live.recent_context, &segs);
-        let _ = app.emit(
-            "meeting-segments",
-            serde_json::json!({"meetingId":live.meeting_id,"segments":segs}),
-        );
+        if !meeting_work::is_accuracy(&db, &live.meeting_id)? {
+            let _ = app.emit("meeting-segments",
+                serde_json::json!({"meetingId":live.meeting_id,"segments":segs}));
+        }
         // Only a newly committed live result may trigger the assistant. Replay
         // after restart must never repeat an external action.
         if active_meeting(app).as_deref() == Some(&live.meeting_id) {
@@ -1767,36 +1805,9 @@ fn note_voice_name(app: &AppHandle, live: &mut Live, key: usize) {
     }
 }
 
-/// End of meeting: upgrade to neural frame-level diarization (Sortformer or
-/// Pyannote) when installed, or consolidate online speaker clusters, relabel
-/// the transcript, and store each speaker's voice centroid. Also supports
-/// in-person mic-only meetings automatically.
+/// Consolidate incremental labels before handing off optional neural refinement.
 fn finish_speakers(app: &AppHandle, live: &mut Live) {
-    let has_neural = models::downloaded_model_path(app, "diarize-sortformer").is_ok()
-        || (models::downloaded_model_path(app, "diarize-segmentation").is_ok()
-            && !live.emb_model.is_empty());
     let db = app.state::<Db>();
-    if has_neural {
-        if let Ok(Some(m)) = store::get_meeting(&db, &live.meeting_id) {
-            let has_sys = m.segments.iter().any(|s| s.source == "system");
-            let mic_ms: i64 = m
-                .segments
-                .iter()
-                .filter(|s| s.source == "mic")
-                .map(|s| (s.end_ms - s.start_ms).max(0))
-                .sum();
-            // Run neural diarization automatically on remote calls, or on
-            // in-person mic-only meetings with at least 20s of speech.
-            if has_sys || mic_ms >= 20_000 {
-                if let Err(e) = redetect_speakers(app, &live.meeting_id, &live.emb_model, None) {
-                    eprintln!("[meeting] post-meeting neural diarization skipped: {e}");
-                } else {
-                    crate::participants::name_speakers(app, &live.meeting_id, true);
-                    return;
-                }
-            }
-        }
-    }
     if live.embedder.is_none() {
         return;
     }
@@ -1827,17 +1838,14 @@ fn finish_speakers(app: &AppHandle, live: &mut Live) {
     crate::participants::name_speakers(app, &live.meeting_id, true);
 }
 
-/// Optional fast local post-meeting transcript polish pass when enabled in
+/// Optional local transcript polish pass when enabled in
 /// Meeting Settings. Never sends meeting audio/transcript to a cloud provider.
-fn maybe_polish_meeting(app: &AppHandle, meeting_id: &str) {
+fn maybe_polish_meeting(app: &AppHandle, meeting_id: &str, recording: bool) -> Result<(), String> {
     let s = settings::load(app);
     if !s.meetings.polish_transcript {
-        return;
+        return Ok(());
     }
-    let all = match models::all_models(app) {
-        Ok(m) => m,
-        Err(_) => return,
-    };
+    let all = models::all_models(app)?;
     let chosen_id = if !s.meetings.summary_model.is_empty() {
         all.iter()
             .find(|m| m.id == s.meetings.summary_model && m.downloaded && m.provider.is_none())
@@ -1852,16 +1860,21 @@ fn maybe_polish_meeting(app: &AppHandle, meeting_id: &str) {
             .map(|m| m.id.clone())
     });
     let Some(id) = chosen_id else {
-        return;
+        return Ok(());
     };
     let Ok(model) = models::llm_model(app, &id) else {
-        return;
+        return Ok(());
     };
-    match crate::transcript_polish::polish_meeting(app, meeting_id, &model) {
-        Ok(n) if n > 0 => eprintln!("[meeting] polished {n} transcript lines locally"),
-        Ok(_) => {}
-        Err(e) => eprintln!("[meeting] transcript polish skipped: {e}"),
-    }
+    use crate::transcript_polish::Mode;
+    let mode = if recording { Mode::Live } else { Mode::Final };
+    crate::transcript_polish::polish_meeting(app, meeting_id, &model, mode, |batch| {
+        if recording && active_meeting(app).as_deref() != Some(meeting_id) {
+            return false;
+        }
+        let st = app.state::<AppState>();
+        *st.meeting.enriching.lock().unwrap() = Some((meeting_id.into(), format!("Polishing transcript · batch {batch}")));
+        true
+    }).map(|_| ())
 }
 
 /// Apply the user's learned corrections ("pria" → "Priya") to meeting text:
@@ -1968,19 +1981,18 @@ pub fn redetect_speakers(
     // Cap whole-track neural diarization at 90 minutes to bound memory (~170 MB).
     const MAX_NEURAL_MS: i64 = 90 * 60 * 1000;
 
-    let mut neural_turns: Option<(Vec<speakers::SpeakerTurn>, Vec<f32>)> = None;
+    let mut worker = crate::asr_worker::Worker::default();
+    let mut neural_turns = None;
 
     // Tier 1: NVIDIA Sortformer v2.1 GGUF (GPU neural frame diarizer, up to 4 speakers).
     if let Some(sf_path) = sortformer_path.filter(|_| num_speakers.is_none_or(|n| n <= 4) && total_ms > 0 && total_ms <= MAX_NEURAL_MS) {
-        if let Ok(full_pcm) = audio_store::read_range(&path, 0, total_ms) {
-            match speakers::diarize_sortformer(&sf_path, &full_pcm) {
-                Ok(turns) if !turns.is_empty() => {
-                    eprintln!("[speakers] Sortformer found {} turns on {target_source}", turns.len());
-                    neural_turns = Some((turns, full_pcm));
-                }
-                Ok(_) => {}
-                Err(e) => eprintln!("[speakers] Sortformer failed, falling back: {e}"),
+        match worker.speakers(&sf_path, &path, total_ms, None, num_speakers) {
+            Ok(turns) if !turns.is_empty() => {
+                eprintln!("[speakers] Sortformer found {} turns on {target_source}", turns.len());
+                neural_turns = Some(turns);
             }
+            Ok(_) => {}
+            Err(e) => eprintln!("[speakers] Sortformer failed, falling back: {e}"),
         }
     }
 
@@ -1988,23 +2000,23 @@ pub fn redetect_speakers(
     if neural_turns.is_none() {
         if let (Some(seg_p), Some(ep)) = (pyannote_path.as_deref(), emb_path.as_deref()) {
             if total_ms > 0 && total_ms <= MAX_NEURAL_MS {
-                if let Ok(full_pcm) = audio_store::read_range(&path, 0, total_ms) {
-                    match speakers::diarize_pyannote(seg_p, ep, &full_pcm, num_speakers) {
-                        Ok(turns) if !turns.is_empty() => {
-                            eprintln!("[speakers] Pyannote found {} turns on {target_source}", turns.len());
-                            neural_turns = Some((turns, full_pcm));
-                        }
-                        Ok(_) => {}
-                        Err(e) => eprintln!("[speakers] Pyannote failed, falling back: {e}"),
+                match worker.speakers(seg_p, &path, total_ms, Some(ep), num_speakers) {
+                    Ok(turns) if !turns.is_empty() => {
+                        eprintln!("[speakers] Pyannote found {} turns on {target_source}", turns.len());
+                        neural_turns = Some(turns);
                     }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("[speakers] Pyannote failed, falling back: {e}"),
                 }
             }
         }
     }
 
-    let centroids = if let Some((turns, full_pcm)) = neural_turns {
+    drop(worker);
+    let centroids = if let Some(turns) = neural_turns {
+        let full_pcm = audio_store::read_range(&path, 0, total_ms)?;
         let mut relabels: Vec<(i64, String)> = Vec::new();
-        let mut splits: Vec<(i64, Vec<Segment>)> = Vec::new();
+        let mut splits: Vec<(i64, &str, Vec<Segment>)> = Vec::new();
         let mut centroid_keys: Vec<Option<usize>> = Vec::new();
         let mut centroid_spans: Vec<(i64, i64)> = Vec::new();
 
@@ -2031,7 +2043,7 @@ pub fn redetect_speakers(
                             words,
                         });
                     }
-                    splits.push((seg.id, replacements));
+                    splits.push((seg.id, &seg.text, replacements));
                 }
             }
         }
@@ -2353,7 +2365,7 @@ fn should_run_accuracy_pass(
 }
 
 /// If the user configured a local post-meeting accuracy model different from
-/// the live model, reset the meeting's jobs with 1.0s-silence offline VAD so
+/// the live model, stage a new set of jobs with 1.0s-silence offline VAD so
 /// the scheduler immediately runs the higher-accuracy pass before diarization
 /// and local transcript polish.
 fn maybe_queue_accuracy_pass(
@@ -2386,13 +2398,14 @@ fn maybe_queue_accuracy_pass(
         post_id,
         live.language.clone(),
         Some(live.emb_model.clone()),
+        true,
     ) {
         Ok(()) => {
             eprintln!("[meeting] queued post-meeting accuracy pass for {meeting_id} using {post_id}");
             true
         }
         Err(e) => {
-            eprintln!("[meeting] post-meeting accuracy pass skipped for {meeting_id}: {e}");
+            fail(app, meeting_id, &format!("Could not queue the accuracy pass. Previous transcript saved. {e}"));
             false
         }
     }
@@ -2406,6 +2419,7 @@ fn queue_retranscribe_jobs(
     model_id: &str,
     language: Option<String>,
     embedding_model: Option<String>,
+    automatic: bool,
 ) -> Result<(), String> {
     let model_id = models::migrate_id(model_id);
     let info = models::find_model(app, model_id)?;
@@ -2429,7 +2443,8 @@ fn queue_retranscribe_jobs(
         .unwrap_or_else(|| models::resolve_embedding_model(app, &settings::load(app).meetings.embedding_model));
     let lang = language.filter(|l| !l.trim().is_empty());
 
-    meeting_work::reset_for_retranscribe(&db, meeting_id, model_id, lang.as_deref(), &emb)?;
+    let reset = if automatic { meeting_work::begin_accuracy } else { meeting_work::reset_for_retranscribe };
+    reset(&db, meeting_id, model_id, lang.as_deref(), &emb)?;
     let vad_path = models::downloaded_model_path(app, "vad-silero").ok();
 
     if has_mic {
@@ -2471,7 +2486,11 @@ pub fn retranscribe(
     {
         return Err("This meeting is already being transcribed.".into());
     }
-    queue_retranscribe_jobs(app, meeting_id, model_id, language, embedding_model)
+    let current = st.meeting.enriching.lock().unwrap();
+    if current.as_ref().is_some_and(|(id, _)| id == meeting_id) {
+        return Err("Wait for speaker identification or polishing to finish.".into());
+    }
+    queue_retranscribe_jobs(app, meeting_id, model_id, language, embedding_model, false)
 }
 
 /// Import a local audio file (WAV, MP3, M4A, AAC, FLAC, OGG/Opus, MP4) as a

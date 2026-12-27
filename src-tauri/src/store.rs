@@ -993,7 +993,7 @@ pub fn speaker_spans(db: &Db, meeting_id: &str) -> Result<Vec<(String, i64, i64)
 pub fn update_segment_text(db: &Db, segment_id: i64, text: &str) -> Result<(), String> {
     let conn = db.0.lock().unwrap();
     conn.execute(
-        "UPDATE segments SET text = ?2 WHERE id = ?1",
+        "UPDATE segments SET text = ?2, polished = 1 WHERE id = ?1",
         params![segment_id, text],
     )
     .map_err(|e| e.to_string())?;
@@ -1022,7 +1022,7 @@ pub fn apply_speaker_splits(
     db: &Db,
     meeting_id: &str,
     relabels: &[(i64, String)],
-    splits: &[(i64, Vec<Segment>)],
+    splits: &[(i64, &str, Vec<Segment>)],
 ) -> Result<(), String> {
     let mut conn = db.0.lock().unwrap();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -1033,14 +1033,14 @@ pub fn apply_speaker_splits(
         )
         .map_err(|e| e.to_string())?;
     }
-    for (old_id, replacements) in splits {
+    for (old_id, original, replacements) in splits {
         if replacements.is_empty() {
             continue;
         }
         let deleted = tx
             .execute(
-                "DELETE FROM segments WHERE id = ?1 AND meeting_id = ?2 AND speaker NOT LIKE 'manual:%'",
-                params![old_id, meeting_id],
+                "DELETE FROM segments WHERE id = ?1 AND meeting_id = ?2 AND text = ?3 AND speaker NOT LIKE 'manual:%'",
+                params![old_id, meeting_id, original],
             )
             .map_err(|e| e.to_string())?;
         if deleted == 0 {

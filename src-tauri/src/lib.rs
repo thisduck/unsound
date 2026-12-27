@@ -990,7 +990,7 @@ async fn polish_meeting_transcript(
     let worker = app.clone();
     let id = meeting_id.clone();
     let edited_count = tauri::async_runtime::spawn_blocking(move || {
-        transcript_polish::polish_meeting(&worker, &id, &model)
+        transcript_polish::polish_meeting(&worker, &id, &model, transcript_polish::Mode::Manual, |_| true)
     })
     .await
     .map_err(|e| e.to_string())??;
