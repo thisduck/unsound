@@ -1293,7 +1293,7 @@ struct Live {
     detect_buf: Vec<f32>,
     /// A detector existed: an unlocked language means "not sure (yet)".
     could_detect: bool,
-    embedder: Option<speakers::Embedder>,
+    embedder: Option<speakers::IsolatedEmbedder>,
     tracker: speakers::SpeakerTracker,
     emb_model: String,
     named: std::collections::HashSet<usize>,
@@ -1360,7 +1360,7 @@ fn run_transcribe(
         None
     } else {
         models::downloaded_model_path(&app, &emb_model)
-            .and_then(|p| speakers::Embedder::new(&p))
+            .and_then(|p| speakers::IsolatedEmbedder::new_with_cancel(&p, &cancel))
             .map_err(|e| eprintln!("[meeting] live speaker labels unavailable: {e}"))
             .ok()
     };
@@ -1648,7 +1648,12 @@ fn process_finals(
             let Some(embedder) = live.embedder.as_mut() else {
                 return p.speaker.to_string();
             };
-            let emb = embedder.embed(&p.samples);
+            let emb = embedder.try_embed_with_cancel(&p.samples, &cancel).unwrap_or_else(|err| {
+                if !cancel.load(Ordering::Relaxed) {
+                    eprintln!("[speakers] Live embedding failed: {err}");
+                }
+                None
+            });
             let end_ms = p.base_ms + p.samples.len() as i64 * 1000 / RATE;
             let key = live.tracker.assign(emb.as_deref(), p.base_ms, end_ms);
             note_voice_name(app, live, key);
@@ -1978,15 +1983,13 @@ pub fn redetect_speakers(
 
     let total_samples = audio_store::sample_count(&path)?;
     let total_ms = total_samples * 1000 / RATE;
-    // Cap whole-track neural diarization at 90 minutes to bound memory (~170 MB).
-    const MAX_NEURAL_MS: i64 = 90 * 60 * 1000;
 
     let mut worker = crate::asr_worker::Worker::default();
     let mut neural_turns = None;
 
     // Tier 1: NVIDIA Sortformer v2.1 GGUF (GPU neural frame diarizer, up to 4 speakers).
-    if let Some(sf_path) = sortformer_path.filter(|_| num_speakers.is_none_or(|n| n <= 4) && total_ms > 0 && total_ms <= MAX_NEURAL_MS) {
-        match worker.speakers(&sf_path, &path, total_ms, None, num_speakers) {
+    if let Some(sf_path) = sortformer_path.filter(|_| num_speakers.is_none_or(|n| n <= 4) && total_ms > 0) {
+        match worker.speakers(&sf_path, &path, total_ms, None, emb_path.as_deref(), num_speakers) {
             Ok(turns) if !turns.is_empty() => {
                 eprintln!("[speakers] Sortformer found {} turns on {target_source}", turns.len());
                 neural_turns = Some(turns);
@@ -1999,8 +2002,8 @@ pub fn redetect_speakers(
     // Tier 2: Offline Pyannote Segmentation 3.0 + embedding model (arbitrary speaker count).
     if neural_turns.is_none() {
         if let (Some(seg_p), Some(ep)) = (pyannote_path.as_deref(), emb_path.as_deref()) {
-            if total_ms > 0 && total_ms <= MAX_NEURAL_MS {
-                match worker.speakers(seg_p, &path, total_ms, Some(ep), num_speakers) {
+            if total_ms > 0 {
+                match worker.speakers(seg_p, &path, total_ms, Some(ep), Some(ep), num_speakers) {
                     Ok(turns) if !turns.is_empty() => {
                         eprintln!("[speakers] Pyannote found {} turns on {target_source}", turns.len());
                         neural_turns = Some(turns);
@@ -2014,7 +2017,6 @@ pub fn redetect_speakers(
 
     drop(worker);
     let centroids = if let Some(turns) = neural_turns {
-        let full_pcm = audio_store::read_range(&path, 0, total_ms)?;
         let mut relabels: Vec<(i64, String)> = Vec::new();
         let mut splits: Vec<(i64, &str, Vec<Segment>)> = Vec::new();
         let mut centroid_keys: Vec<Option<usize>> = Vec::new();
@@ -2049,25 +2051,34 @@ pub fn redetect_speakers(
         }
         store::apply_speaker_splits(&db, meeting_id, &relabels, &splits)?;
         if let Some(ep) = emb_path.as_deref() {
-            speakers::Embedder::new(ep)
-                .map(|mut emb| {
-                    speakers::compute_span_centroids(&mut emb, &centroid_keys, &centroid_spans, &full_pcm)
+            speakers::IsolatedEmbedder::new(ep)
+                .and_then(|mut emb| {
+                    speakers::collect_span_centroids(&centroid_keys, &centroid_spans, |start, end| {
+                        let end = end.min(total_ms);
+                        let start = start.max(0);
+                        let middle = start + (end - start).saturating_sub(speakers::MAX_EMBED_MS).max(0) / 2;
+                        let pcm = audio_store::read_range(&path, middle, end.min(middle + speakers::MAX_EMBED_MS))?;
+                        emb.try_embed(&crate::audio_prep::condition_speech(&pcm))
+                    })
                 })
-                .unwrap_or_default()
+                .unwrap_or_else(|err| {
+                    eprintln!("[speakers] Could not compute centroids: {err}");
+                    Vec::new()
+                })
         } else {
             Vec::new()
         }
     } else {
         // Tier 3: Per-segment embedding clustering (conditioned speech).
         let ep = emb_path.ok_or("Download a speaker model in Settings › Models first.")?;
-        let mut embedder = speakers::Embedder::new(&ep)?;
+        let mut embedder = speakers::IsolatedEmbedder::new(&ep)?;
         let mut embeddings = Vec::with_capacity(spans.len());
         for &(start, end) in &spans {
             // The embedder needs at most ten seconds. Keep long recordings on disk.
             let end = end.min(start + 10_000);
             let pcm = audio_store::read_samples(&path, start * 16, end * 16)?;
             let conditioned = crate::audio_prep::condition_speech(&pcm);
-            embeddings.push(embedder.embed(&conditioned));
+            embeddings.push(embedder.try_embed(&conditioned)?);
         }
         let (keys, centroids) = speakers::cluster_embeddings_with(
             &embeddings,
@@ -2131,13 +2142,13 @@ pub fn remember_voice(
             let m=store::get_meeting(&db,meeting_id)?.ok_or("meeting not found")?;
             let raw_model=meeting_work::embedding_model(&db,meeting_id).unwrap_or_else(|_|settings::load(app).meetings.embedding_model);
             let model=models::resolve_embedding_model(app,&raw_model);
-            let mut embedder=speakers::Embedder::new(&models::downloaded_model_path(app,&model)?)?;
+            let mut embedder=speakers::IsolatedEmbedder::new(&models::downloaded_model_path(app,&model)?)?;
             let mut centroid=Vec::new(); let mut count=0; let mut speech=0;
             for s in m.segments.iter().filter(|s|s.speaker==speaker && s.end_ms-s.start_ms>=2000).take(15) {
                 let end=s.end_ms.min(s.start_ms+10_000);
                 let path=if s.source=="mic" { audio_store::mic_path(app,meeting_id)? } else { audio_store::system_path(app,meeting_id)? };
                 let pcm=audio_store::read_samples(&path,s.start_ms*16,end*16)?;
-                if let Some(embedding)=embedder.embed(&pcm) {
+                if let Some(embedding)=embedder.try_embed(&pcm)? {
                     centroid=speakers::blend_weighted(&centroid,count,&embedding,1);
                     count+=1; speech+=end-s.start_ms;
                 }

@@ -26,6 +26,7 @@ enum Model {
     Moonshine(PathBuf),
     LocalLlm(PathBuf),
     Diarizer(PathBuf),
+    Embedder(PathBuf),
 }
 
 impl Model {
@@ -49,10 +50,12 @@ enum Job {
     Words(Vec<f32>),
     Detect(Vec<f32>),
     Polish(Vec<(String, String)>, serde_json::Value),
+    Embed(Option<Vec<f32>>),
     Speakers {
         wav: PathBuf,
         end_ms: i64,
         embedding: Option<PathBuf>,
+        identity: Option<PathBuf>,
         count: Option<usize>,
     },
 }
@@ -125,6 +128,7 @@ enum Output {
     Language(Option<String>),
     Edits(serde_json::Value),
     Turns(Vec<crate::speakers::SpeakerTurn>),
+    Embedding(Option<Vec<f32>>),
 }
 
 type Response = Result<Output, String>;
@@ -210,10 +214,29 @@ fn samples_for_wire(samples: &[f32]) -> Vec<f32> {
 
 impl Worker {
     fn request(&mut self, request: Request, cancel: &AtomicBool) -> Response {
+        // Optional stages have their own deadlines. The meeting watchdog
+        // supervises speech calls; it cannot cancel this independent queue.
+        let limit = match &request.job {
+            Job::Embed(_) => Some(Duration::from_secs(15)),
+            Job::Polish(..) => Some(Duration::from_secs(180)),
+            Job::Speakers { end_ms, .. } => {
+                Some(Duration::from_secs(120 + end_ms.unsigned_abs() / 10000))
+            }
+            _ => None,
+        };
+        self.request_with_deadline(request, cancel, limit)
+    }
+
+    fn request_with_deadline(
+        &mut self,
+        request: Request,
+        cancel: &AtomicBool,
+        limit: Option<Duration>,
+    ) -> Response {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
-        let result = self.request_inner(request, cancel);
+        let result = self.request_inner(request, cancel, limit);
         match result {
             Ok(response) => response,
             Err(err) => {
@@ -223,21 +246,17 @@ impl Worker {
         }
     }
 
-    fn request_inner(&mut self, request: Request, cancel: &AtomicBool) -> ExchangeResult {
+    fn request_inner(
+        &mut self,
+        request: Request,
+        cancel: &AtomicBool,
+        limit: Option<Duration>,
+    ) -> ExchangeResult {
         if self.process.is_none() {
             let mut command = Command::new(std::env::current_exe().map_err(|err| err.to_string())?);
             command.arg(FLAG);
             self.process = Some(Process::spawn(command)?);
         }
-        // Optional stages have their own deadlines. The meeting watchdog
-        // supervises speech calls; it cannot cancel this independent queue.
-        let limit = match &request.job {
-            Job::Polish(..) => Some(Duration::from_secs(180)),
-            Job::Speakers { end_ms, .. } => {
-                Some(Duration::from_secs(120 + end_ms.unsigned_abs() / 10000))
-            }
-            _ => None,
-        };
         let started = std::time::Instant::now();
         let (reply, response) = mpsc::channel();
         self.process
@@ -288,12 +307,31 @@ impl Worker {
         }
     }
 
+    pub fn embedding(
+        &mut self,
+        path: &Path,
+        samples: Option<&[f32]>,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<f32>>, String> {
+        let request = Request {
+            model: Model::Embedder(path.to_owned()),
+            job: Job::Embed(samples.map(samples_for_wire)),
+            language: None,
+            prompt: None,
+        };
+        match self.request(request, cancel)? {
+            Output::Embedding(value) => Ok(value),
+            _ => Err("Invalid embedding result".into()),
+        }
+    }
+
     pub fn speakers(
         &mut self,
         path: &std::path::Path,
         wav: &std::path::Path,
         end_ms: i64,
         embedding: Option<&std::path::Path>,
+        identity: Option<&Path>,
         count: Option<usize>,
     ) -> Result<Vec<crate::speakers::SpeakerTurn>, String> {
         let request = Request {
@@ -302,6 +340,7 @@ impl Worker {
                 wav: wav.to_owned(),
                 end_ms,
                 embedding: embedding.map(Into::into),
+                identity: identity.map(Into::into),
                 count,
             },
             language: None,
@@ -443,6 +482,7 @@ impl LocalCaches {
 struct Inference {
     caches: LocalCaches,
     moonshine: Option<Engine>,
+    embedder: Option<(PathBuf, crate::speakers::Embedder)>,
     llm: crate::llm::LlmState,
 }
 
@@ -471,22 +511,77 @@ impl Inference {
             )
             .map(Output::Edits);
         }
+        if let Job::Embed(samples) = job {
+            let Model::Embedder(path) = model else {
+                return Err("Expected embedding model".into());
+            };
+            if !matches!(&self.embedder, Some((loaded, _)) if *loaded == path) {
+                self.embedder = Some((path.clone(), crate::speakers::Embedder::new(&path)?));
+            }
+            let (_, embedder) = self.embedder.as_mut().unwrap();
+            return Ok(Output::Embedding(
+                samples.and_then(|samples| embedder.embed(&samples)),
+            ));
+        }
         if let Job::Speakers {
             wav,
             end_ms,
             embedding,
+            identity,
             count,
         } = job
         {
             let Model::Diarizer(path) = model else {
                 return Err("Expected speaker model".into());
             };
-            let samples = crate::audio_store::read_range(&wav, 0, end_ms)?;
-            return match embedding {
-                Some(ep) => crate::speakers::diarize_pyannote(&path, &ep, &samples, count),
-                None => crate::speakers::diarize_sortformer(&path, &samples),
+            use crate::speakers;
+            if end_ms <= speakers::DIARIZATION_WINDOW_MS {
+                let samples = crate::audio_store::read_range(&wav, 0, end_ms)?;
+                return match embedding {
+                    Some(ep) => speakers::diarize_pyannote(&path, &ep, &samples, count),
+                    None => speakers::diarize_sortformer(&path, &samples),
+                }
+                .map(Output::Turns);
             }
-            .map(Output::Turns);
+            let mut identity = identity
+                .as_deref()
+                .and_then(|path| speakers::Embedder::new(path).ok());
+            let threshold = identity
+                .as_ref()
+                .map(|model| model.params().offline)
+                .unwrap_or(1.0);
+            let read = |start, end| crate::audio_store::read_range(&wav, start, end);
+            let embed = |samples: &[f32]| identity.as_mut().and_then(|model| model.embed(samples));
+            let turns = if let Some(ep) = embedding {
+                // A window can contain only a subset of the meeting's speakers.
+                let mut model = speakers::load_pyannote(&path, &ep, None)?;
+                speakers::diarize_windows(
+                    end_ms,
+                    read,
+                    |pcm| speakers::run_pyannote(&mut model, pcm),
+                    embed,
+                    threshold,
+                )
+                .and_then(|turns| {
+                    let actual = turns.iter().map(|turn| turn.speaker + 1).max().unwrap_or(0);
+                    if count.is_some_and(|requested| requested > 0 && requested != actual) {
+                        return Err(
+                            "Windowed Pyannote did not find the requested speaker count".into()
+                        );
+                    }
+                    Ok(turns)
+                })
+            } else {
+                let model = speakers::load_sortformer(&path)?;
+                speakers::diarize_windows(
+                    end_ms,
+                    read,
+                    |pcm| speakers::run_sortformer(&model, pcm),
+                    embed,
+                    threshold,
+                )
+            };
+            return turns.map(Output::Turns);
         }
         let caches = self.caches.borrow();
         if let Job::Detect(samples) = job {
@@ -514,7 +609,7 @@ impl Inference {
                     Model::Parakeet(path) => Engine::Parakeet(path),
                     Model::Qwen3Asr(path) => Engine::Qwen3Asr(path),
                     Model::Cohere(path) => Engine::Cohere(path),
-                    Model::LocalLlm(_) | Model::Diarizer(_) => {
+                    Model::LocalLlm(_) | Model::Diarizer(_) | Model::Embedder(_) => {
                         return Err("Expected speech model".into())
                     }
                     Model::Moonshine(_) => unreachable!(),
@@ -547,7 +642,9 @@ impl Inference {
             .map(Output::Preview),
             Job::Words(samples) => asr::preview_words(caches, engine, &samples, stop)
                 .map(|words| Output::Words(words.into_iter().map(Into::into).collect())),
-            Job::Detect(_) | Job::Polish(..) | Job::Speakers { .. } => unreachable!(),
+            Job::Detect(_) | Job::Polish(..) | Job::Speakers { .. } | Job::Embed(_) => {
+                unreachable!()
+            }
         }
     }
 }
@@ -606,6 +703,29 @@ mod tests {
             matches!(serde_json::from_slice::<Response>(&response).unwrap(),
             Ok(Output::Words(words)) if words.is_empty())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_embedding_discards_worker() {
+        let mut blocked = Command::new("sh");
+        blocked.args(["-c", "exec sleep 30"]);
+        let mut worker = Worker {
+            process: Some(Process::spawn(blocked).unwrap()),
+        };
+        let request = Request {
+            model: Model::Embedder("unused-model".into()),
+            job: Job::Embed(None),
+            language: None,
+            prompt: None,
+        };
+        let result = worker.request_with_deadline(
+            request,
+            &AtomicBool::new(false),
+            Some(Duration::from_millis(50)),
+        );
+        assert!(matches!(result, Err(error) if error.contains("deadline")));
+        assert!(worker.process.is_none());
     }
 
     #[cfg(unix)]

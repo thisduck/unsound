@@ -18,6 +18,49 @@
 
 use sherpa_rs::speaker_id::{EmbeddingExtractor, ExtractorConfig};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+mod windowed;
+pub(crate) use windowed::{diarize_windows, DIARIZATION_WINDOW_MS};
+
+pub(crate) struct IsolatedEmbedder {
+    path: std::path::PathBuf,
+    worker: crate::asr_worker::Worker,
+}
+
+impl IsolatedEmbedder {
+    pub fn new(path: &Path) -> Result<Self, String> {
+        Self::new_with_cancel(path, &AtomicBool::new(false))
+    }
+
+    pub fn new_with_cancel(path: &Path, cancel: &AtomicBool) -> Result<Self, String> {
+        let mut worker = crate::asr_worker::Worker::default();
+        worker.embedding(path, None, cancel)?;
+        Ok(Self {
+            path: path.to_owned(),
+            worker,
+        })
+    }
+
+    pub fn params(&self) -> Params {
+        Params::for_model(&self.path)
+    }
+
+    pub fn try_embed(&mut self, samples: &[f32]) -> Result<Option<Vec<f32>>, String> {
+        self.try_embed_with_cancel(samples, &AtomicBool::new(false))
+    }
+
+    pub fn try_embed_with_cancel(
+        &mut self,
+        samples: &[f32],
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<f32>>, String> {
+        match Embedder::window(samples) {
+            Some(window) => self.worker.embedding(&self.path, Some(window), cancel),
+            None => Ok(None),
+        }
+    }
+}
 
 const SAMPLE_RATE: u32 = 16_000;
 
@@ -142,22 +185,23 @@ impl Embedder {
     /// L2-normalized embedding of 16 kHz mono speech, or `None` when the audio
     /// is too short (< `MIN_EMBED_MS`) or the model returns nothing usable.
     pub fn embed(&mut self, samples: &[f32]) -> Option<Vec<f32>> {
+        let window = Self::window(samples)?;
+        let v = self.ext.compute_speaker_embedding(window.to_vec(), SAMPLE_RATE).ok()?;
+        normalize(v)
+    }
+
+    fn window(samples: &[f32]) -> Option<&[f32]> {
         let min = ms_to_samples(MIN_EMBED_MS);
         if samples.len() < min {
             return None;
         }
         let max = ms_to_samples(MAX_EMBED_MS);
-        let window = if samples.len() > max {
+        Some(if samples.len() > max {
             let start = (samples.len() - max) / 2;
             &samples[start..start + max]
         } else {
             samples
-        };
-        let v = self
-            .ext
-            .compute_speaker_embedding(window.to_vec(), SAMPLE_RATE)
-            .ok()?;
-        normalize(v)
+        })
     }
 }
 
@@ -891,9 +935,23 @@ pub fn diarize_sortformer(model_path: &Path, samples: &[f32]) -> Result<Vec<Spea
     if samples.len() < SAMPLE_RATE as usize / 2 {
         return Ok(Vec::new());
     }
+    let model = load_sortformer(model_path)?;
+    run_sortformer(&model, samples)
+}
+
+pub(crate) fn load_sortformer(path: &Path) -> Result<transcribe_cpp::Model, String> {
+    transcribe_cpp::Model::load(path)
+        .map_err(|e| format!("failed to load Sortformer diarizer: {e}"))
+}
+
+pub(crate) fn run_sortformer(
+    model: &transcribe_cpp::Model,
+    samples: &[f32],
+) -> Result<Vec<SpeakerTurn>, String> {
+    if samples.len() < SAMPLE_RATE as usize / 2 {
+        return Ok(Vec::new());
+    }
     let conditioned = crate::audio_prep::condition_speech(samples);
-    let model = transcribe_cpp::Model::load(model_path)
-        .map_err(|e| format!("failed to load Sortformer diarizer: {e}"))?;
     let mut session = model
         .diarize_session()
         .map_err(|e| format!("failed to start Sortformer session: {e}"))?;
@@ -919,7 +977,15 @@ pub fn diarize_pyannote(
     if samples.len() < SAMPLE_RATE as usize / 2 {
         return Ok(Vec::new());
     }
-    let conditioned = crate::audio_prep::condition_speech(samples);
+    let mut diarizer = load_pyannote(seg_path, emb_path, num_speakers)?;
+    run_pyannote(&mut diarizer, samples)
+}
+
+pub(crate) fn load_pyannote(
+    seg_path: &Path,
+    emb_path: &Path,
+    num_speakers: Option<usize>,
+) -> Result<sherpa_rs::diarize::Diarize, String> {
     let config = sherpa_rs::diarize::DiarizeConfig {
         num_clusters: Some(num_speakers.filter(|&n| n > 0).map(|n| n as i32).unwrap_or(-1)),
         threshold: Some(0.55),
@@ -928,8 +994,18 @@ pub fn diarize_pyannote(
         provider: None,
         debug: false,
     };
-    let mut diarizer = sherpa_rs::diarize::Diarize::new(seg_path, emb_path, config)
-        .map_err(|e| format!("failed to init pyannote diarizer: {e}"))?;
+    sherpa_rs::diarize::Diarize::new(seg_path, emb_path, config)
+        .map_err(|e| format!("failed to init pyannote diarizer: {e}"))
+}
+
+pub(crate) fn run_pyannote(
+    diarizer: &mut sherpa_rs::diarize::Diarize,
+    samples: &[f32],
+) -> Result<Vec<SpeakerTurn>, String> {
+    if samples.len() < SAMPLE_RATE as usize / 2 {
+        return Ok(Vec::new());
+    }
+    let conditioned = crate::audio_prep::condition_speech(samples);
     let segments = diarizer
         .compute(conditioned, None)
         .map_err(|e| format!("pyannote diarization failed: {e}"))?;
@@ -1122,29 +1198,36 @@ pub fn compute_span_centroids(
     spans: &[(i64, i64)],
     audio_samples: &[f32],
 ) -> Vec<(usize, Vec<f32>, usize, i64)> {
+    collect_span_centroids(keys, spans, |start_ms, end_ms| {
+        let from = ms_to_samples(start_ms);
+        let to = ms_to_samples(end_ms).min(audio_samples.len());
+        Ok((to > from).then(|| crate::audio_prep::condition_speech(&audio_samples[from..to]))
+            .and_then(|chunk| embedder.embed(&chunk)))
+    }).expect("in-memory embedding is infallible")
+}
+
+pub(crate) fn collect_span_centroids(
+    keys: &[Option<usize>],
+    spans: &[(i64, i64)],
+    mut embed: impl FnMut(i64, i64) -> Result<Option<Vec<f32>>, String>,
+) -> Result<Vec<(usize, Vec<f32>, usize, i64)>, String> {
     let mut by_key = std::collections::BTreeMap::<usize, (Vec<f32>, usize, i64)>::new();
     for (&key, &(start_ms, end_ms)) in keys.iter().zip(spans) {
         let Some(k) = key else { continue };
         let entry = by_key.entry(k).or_insert_with(|| (Vec::new(), 0, 0));
         entry.1 += 1;
         entry.2 += (end_ms - start_ms).max(0);
-        let from = ((start_ms.max(0) as u64) * SAMPLE_RATE as u64 / 1000) as usize;
-        let to = ((end_ms.max(start_ms) as u64) * SAMPLE_RATE as u64 / 1000)
-            .min(audio_samples.len() as u64) as usize;
-        if to > from {
-            let chunk = crate::audio_prep::condition_speech(&audio_samples[from..to]);
-            if let Some(emb) = embedder.embed(&chunk) {
-                if entry.0.is_empty() {
-                    entry.0 = emb;
-                } else {
-                    for (s, x) in entry.0.iter_mut().zip(&emb) {
-                        *s += x;
-                    }
+        if let Some(emb) = embed(start_ms, end_ms)? {
+            if entry.0.is_empty() {
+                entry.0 = emb;
+            } else {
+                for (sum, value) in entry.0.iter_mut().zip(&emb) {
+                    *sum += value;
                 }
             }
         }
     }
-    by_key
+    Ok(by_key
         .into_iter()
         .map(|(k, (sum, n_segs, speech_ms))| {
             let centroid = if sum.is_empty() {
@@ -1154,7 +1237,7 @@ pub fn compute_span_centroids(
             };
             (k, centroid, n_segs, speech_ms)
         })
-        .collect()
+        .collect())
 }
 
 // ---- tests -------------------------------------------------------------------
