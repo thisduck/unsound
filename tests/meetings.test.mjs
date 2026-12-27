@@ -141,6 +141,8 @@ test("a saved transcript can produce notes while optional work continues", async
   h.rows.set(id, { meetingId: id, state: "complete", stage, pending: 0 });
   await act(async () => h.poll());
   assert.equal(h.view("DetailView").props.work.stage, stage);
+  assert.equal(h.jobs.has(id), false, "automatic notes wait for a stable transcript");
+  await act(async () => { h.view("DetailView").props.onSummarize(); });
   assert.ok(h.jobs.has(id));
   await h.completeTranscript(id);
   assert.equal(h.view("DetailView").props.work, undefined);

@@ -395,7 +395,8 @@ export function Meetings({ stt, llm, language, models, onModelsChanged, onActiva
   useEffect(() => {
     // A stopped meeting keeps processing even after navigation or a new recording.
     for (const [id, modelId] of summarizeAfter.current) {
-      if (work.some((w) => w.meetingId === id && w.state === "complete")) {
+      // Automatic notes need a stable revision. Manual summaries remain available.
+      if (work.some((w) => w.meetingId === id && w.state === "complete" && !w.stage)) {
         void summarize(id, modelId);
       }
     }

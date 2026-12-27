@@ -236,8 +236,9 @@ pub fn statuses(db: &Db) -> Result<Vec<Status>, String> {
         .prepare(
             "SELECT w.meeting_id,w.state,w.error,w.warning,w.mic_samples,w.system_samples,
         (SELECT COUNT(*) FROM transcription_jobs j WHERE j.meeting_id=w.meeting_id AND done=0),
-        (SELECT COALESCE(SUM(end_sample-start_sample),0)/16 FROM transcription_jobs j WHERE j.meeting_id=w.meeting_id AND done=0)
-        FROM meeting_work w ORDER BY w.rowid DESC",
+        (SELECT COALESCE(SUM(end_sample-start_sample),0)/16 FROM transcription_jobs j WHERE j.meeting_id=w.meeting_id AND done=0),
+        CASE WHEN w.state='complete' AND e.stage IS NOT NULL THEN 'Preparing transcript updates' ELSE '' END
+        FROM meeting_work w LEFT JOIN meeting_enrichment e USING(meeting_id) ORDER BY w.rowid DESC",
         )
         .map_err(|e| e.to_string())?;
     let rows = q
@@ -245,7 +246,7 @@ pub fn statuses(db: &Db) -> Result<Vec<Status>, String> {
             Ok(Status {
                 meeting_id: r.get(0)?,
                 state: r.get(1)?,
-                stage: String::new(),
+                stage: r.get(8)?,
                 error: r.get(2)?,
                 warning: r.get(3)?,
                 mic_samples: r.get(4)?,
