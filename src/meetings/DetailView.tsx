@@ -776,7 +776,7 @@ export function DetailView(p: Props) {
         <button role="tab" aria-selected={tab === "notes"} onClick={() => setTab("notes")}>Your notes</button>
       </div>
 
-      <div className="detail-body">
+      <div key={tab} className="detail-body">
         {tab === "summary" ? summaryTab : tab === "transcript" ? transcriptTab : notesTab}
       </div>
 

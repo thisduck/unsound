@@ -1,7 +1,19 @@
 /* ── meeting detail: header, tabs, summary, transcript, player ───── */
 
+.meeting-page,
 .meet-detail {
-  padding-bottom: 40px;
+  display: flex;
+  flex-direction: column;
+}
+
+.page.meeting-page {
+  height: 100%;
+  padding-bottom: 0;
+}
+
+.meet-detail {
+  flex: 1;
+  min-height: 0;
 }
 
 .detail-head {
@@ -45,13 +57,21 @@
 }
 
 .detail-tabs {
-  margin: 20px 0 18px;
+  margin: 20px 0 0;
 }
 
 .detail-body {
+  flex: 1;
+  overflow-y: auto;
+  margin: 0 -32px;
+  padding: 18px 32px 56px;
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.detail-body > * {
+  flex-shrink: 0;
 }
 
 .detail-body > .alert {
@@ -388,14 +408,12 @@
 
 /* ── audio player ── */
 .player {
-  position: sticky;
-  bottom: 16px;
   display: flex;
   align-items: center;
   gap: 10px;
   width: fit-content;
   min-width: 260px;
-  margin: 20px auto 0;
+  margin: 12px auto 16px;
   padding: 6px 6px 6px 8px;
   border-radius: 99px;
   background: var(--raised);

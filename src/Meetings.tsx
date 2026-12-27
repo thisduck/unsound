@@ -611,7 +611,7 @@ export function Meetings({ stt, llm, language, models, onModelsChanged, onActiva
   // ── a meeting ──
   if (selected) {
     return (
-      <div className="page meetings">
+      <div className="page meetings meeting-page">
         {banner}
         {callEnded}
         <div className="page-bar">
