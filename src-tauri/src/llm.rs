@@ -80,6 +80,21 @@ struct CachedContext {
 struct Loaded {
     llama: LlamaModel,
     ctx_cost: CtxCost,
+    /// Only skip deterministic cleanup when this model already returned
+    /// the same transcript for the exact same instructions and style.
+    unchanged: Mutex<Option<Unchanged>>,
+}
+
+struct Unchanged {
+    prompt: String,
+    transcript: String,
+    lowercase: bool,
+}
+
+impl Unchanged {
+    fn matches(&self, prompt: &str, transcript: &str, lowercase: bool) -> bool {
+        self.prompt == prompt && self.transcript == transcript && self.lowercase == lowercase
+    }
 }
 
 impl Deref for Loaded {
@@ -212,7 +227,7 @@ impl LlmState {
         let llama = LlamaModel::load_from_file(backend, model_path, &params)
             .map_err(|e| format!("failed to load LLM: {e}"))?;
         let ctx_cost = measure_ctx_cost(backend, &llama)?;
-        let model = Arc::new(Loaded { llama, ctx_cost });
+        let model = Arc::new(Loaded { llama, ctx_cost, unchanged: Mutex::default() });
         loaded.push((key, model.clone()));
         Ok(model)
     }
@@ -540,6 +555,16 @@ pub(crate) fn cleanup(
             let backend = backend()?;
             let model = state.model_for(path)?;
             let prompt = render_prompt(&model, &messages)?;
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Ok(String::new());
+            }
+            let remember = transcript.len() <= 512 && target_lang.is_none() && !transliterate;
+            if remember && model.unchanged.lock().unwrap().as_ref()
+                .is_some_and(|entry| entry.matches(&prompt, transcript, force_lowercase))
+            {
+                on_token(transcript);
+                return Ok(transcript.to_owned());
+            }
             let tokens = tokenize(&model, &prompt)?;
             // Dictation cleanup copies most words verbatim from the transcript
             // (and any pre-cleaned stretch prefix); greedy decoding with
@@ -557,9 +582,18 @@ pub(crate) fn cleanup(
                 cancel,
                 ..Default::default()
             };
-            with_prompt(state, Slot::Cleanup, backend, &model, &tokens, MAX_NEW_TOKENS, |ctx, batch| {
+            let result = with_prompt(state, Slot::Cleanup, backend, &model, &tokens, MAX_NEW_TOKENS, |ctx, batch| {
                 sample(on_token, &model, ctx, batch, tokens.len(), &gen)
-            })?
+            })?;
+            if remember && result == transcript && result.trim() == result
+                && !result.starts_with("<transcript>") && !result.ends_with("</transcript>")
+                && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                *model.unchanged.lock().unwrap() = Some(Unchanged {
+                    prompt, transcript: result.clone(), lowercase: force_lowercase,
+                });
+            }
+            result
         }
     };
 
@@ -1547,6 +1581,15 @@ mod tests {
         let (src, end, ngram, draft) = lookup.propose(&t(&[50, 99, 10]), 10).unwrap();
         assert_eq!((src, end, ngram), (1, 3, 2));
         assert_eq!(draft, t(&[8, 9]));
+    }
+
+    #[test]
+    fn unchanged_cleanup_requires_identical_text_prompt_and_case() {
+        let entry = Unchanged { prompt: "style".into(), transcript: "Hi".into(), lowercase: false };
+        assert!(entry.matches("style", "Hi", false));
+        assert!(!entry.matches("style", "Hi ", false));
+        assert!(!entry.matches("other", "Hi", false));
+        assert!(!entry.matches("style", "Hi", true));
     }
 
     #[test]
