@@ -525,6 +525,24 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         }
     }
 
+    if version < 10 {
+        conn.execute_batch("BEGIN;
+            ALTER TABLE segments ADD COLUMN polished INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE meeting_work ADD COLUMN accuracy INTEGER NOT NULL DEFAULT 0;
+            CREATE TABLE accuracy_segments (
+                id INTEGER PRIMARY KEY,
+                meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+                speaker TEXT NOT NULL, source TEXT NOT NULL,
+                start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+                text TEXT NOT NULL, words TEXT NOT NULL);
+            CREATE INDEX accuracy_segments_meeting ON accuracy_segments(meeting_id);
+            CREATE TABLE meeting_enrichment(
+                meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+                stage TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
+            );
+            PRAGMA user_version=10; COMMIT;")?;
+    }
+
     Ok(())
 }
 
@@ -1941,17 +1959,26 @@ mod tests {
             let conn = Connection::open(&path).unwrap();
             migrate(&conn).unwrap();
             conn.execute_batch(
-                "ALTER TABLE meetings DROP COLUMN participants;
+                "DROP TABLE meeting_enrichment;
+                 DROP TABLE accuracy_segments;
+                 ALTER TABLE segments DROP COLUMN polished;
+                 ALTER TABLE meeting_work DROP COLUMN accuracy;
+                 ALTER TABLE meetings DROP COLUMN participants;
                  ALTER TABLE speaker_names DROP COLUMN source;
                  PRAGMA user_version=7;
                  INSERT INTO meetings (id, started_at, attendees) VALUES ('m', '2026-11-01T10:00:00Z', '[\"Priya\"]');
+                 INSERT INTO meeting_work (meeting_id, state) VALUES ('m', 'complete');
                  INSERT INTO speaker_names (meeting_id, speaker, name) VALUES ('m', 'them:0', 'Priya');",
             )
             .unwrap();
         }
         let db = open_path(&path).unwrap();
         let version: i64 = db.0.lock().unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
+        let accuracy: bool = db.0.lock().unwrap().query_row(
+            "SELECT accuracy FROM meeting_work WHERE meeting_id='m'", [], |r| r.get(0),
+        ).unwrap();
+        assert!(!accuracy);
         assert_eq!(
             speaker_names_with_source(&db, "m").unwrap()["them:0"],
             ("Priya".to_string(), "user".to_string())

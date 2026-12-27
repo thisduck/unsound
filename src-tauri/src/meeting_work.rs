@@ -16,6 +16,7 @@ const CUT_HOP: usize = 160; // 10 ms
 pub struct Status {
     pub meeting_id: String,
     pub state: String,
+    pub stage: String,
     pub error: String,
     pub warning: String,
     pub mic_samples: i64,
@@ -66,37 +67,118 @@ pub fn reset_for_retranscribe(
     language: Option<&str>,
     embedding: &str,
 ) -> Result<(), String> {
-    let mut conn = db.0.lock().unwrap();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    restart_transcription(db, id, model, language, embedding, false)
+}
+
+/// Start an accuracy pass while keeping the published transcript available.
+pub fn begin_accuracy(
+    db: &Db,
+    id: &str,
+    model: &str,
+    language: Option<&str>,
+    embedding: &str,
+) -> Result<(), String> {
+    restart_transcription(db, id, model, language, embedding, true)
+}
+
+fn clear_transcript(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<(), String> {
     tx.execute("DELETE FROM segments WHERE meeting_id=?1", [id])
         .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM meeting_chunks WHERE meeting_id=?1", [id])
         .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM meeting_speakers WHERE meeting_id=?1", [id])
         .map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM transcription_jobs WHERE meeting_id=?1", [id])
-        .map_err(|e| e.to_string())?;
     tx.execute(
         "DELETE FROM speaker_names WHERE meeting_id=?1 AND speaker != 'me'",
         [id],
     )
     .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn restart_transcription(
+    db: &Db,
+    id: &str,
+    model: &str,
+    language: Option<&str>,
+    embedding: &str,
+    accuracy: bool,
+) -> Result<(), String> {
+    let mut conn = db.0.lock().unwrap();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    if !accuracy {
+        clear_transcript(&tx, id)?;
+    }
+    tx.execute("DELETE FROM accuracy_segments WHERE meeting_id=?1", [id])
+        .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM transcription_jobs WHERE meeting_id=?1", [id])
+        .map_err(|e| e.to_string())?;
     tx.execute(
         "UPDATE meetings SET stt_model=?2, lang=?3 WHERE id=?1",
         params![id, model, language],
     )
     .map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT INTO meeting_work(meeting_id,state,embedding_model,error,warning)
-         VALUES (?1,'finishing',?2,'','')
+        "INSERT INTO meeting_work(meeting_id,state,embedding_model,error,warning,accuracy)
+         VALUES (?1,'finishing',?2,'','',?3)
          ON CONFLICT(meeting_id) DO UPDATE SET
             state='finishing',
             embedding_model=excluded.embedding_model,
             error='',
-            warning=''",
-        params![id, embedding],
+            warning='',
+            accuracy=excluded.accuracy",
+        params![id, embedding, accuracy],
     )
     .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+pub fn is_accuracy(db: &Db, id: &str) -> Result<bool, String> {
+    accuracy_on(&db.0.lock().unwrap(), id)
+}
+
+fn accuracy_on(conn: &rusqlite::Connection, id: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM meeting_work WHERE meeting_id=?1 AND accuracy=1)",
+        [id],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Publish a completed accuracy pass. An empty pass keeps the original transcript.
+pub fn publish_accuracy(db: &Db, id: &str) -> Result<(), String> {
+    let mut conn = db.0.lock().unwrap();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    if !accuracy_on(&tx, id)? {
+        return Ok(());
+    }
+    let pending: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM transcription_jobs WHERE meeting_id=?1 AND done=0)",
+        [id],
+        |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if pending {
+        return Err("Accuracy pass still has pending transcription jobs.".into());
+    }
+    let has_text: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM accuracy_segments WHERE meeting_id=?1 AND trim(text) != '')",
+        [id],
+        |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if has_text {
+        clear_transcript(&tx, id)?;
+        tx.execute(
+            "INSERT INTO segments(meeting_id,speaker,source,start_ms,end_ms,text,words)
+             SELECT meeting_id,speaker,source,start_ms,end_ms,text,words
+             FROM accuracy_segments WHERE meeting_id=?1 ORDER BY id",
+            [id],
+        ).map_err(|e| e.to_string())?;
+    }
+    tx.execute("DELETE FROM accuracy_segments WHERE meeting_id=?1", [id])
+        .map_err(|e| e.to_string())?;
+    tx.execute("UPDATE meeting_work SET accuracy=0 WHERE meeting_id=?1", [id])
+        .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -148,6 +230,7 @@ pub fn statuses(db: &Db) -> Result<Vec<Status>, String> {
             Ok(Status {
                 meeting_id: r.get(0)?,
                 state: r.get(1)?,
+                stage: String::new(),
                 error: r.get(2)?,
                 warning: r.get(3)?,
                 mic_samples: r.get(4)?,
@@ -356,9 +439,11 @@ pub fn complete_batch(
             return Ok(false);
         }
     }
+    let table = if accuracy_on(&tx, id)? { "accuracy_segments" } else { "segments" };
+    let insert = format!("INSERT INTO {table}(meeting_id,speaker,source,start_ms,end_ms,text,words) VALUES (?1,?2,?3,?4,?5,?6,?7)");
     for s in segments {
         let words_json = crate::store::encode_words(&s.words);
-        tx.execute("INSERT INTO segments(meeting_id,speaker,source,start_ms,end_ms,text,words) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        tx.execute(&insert,
             params![id,s.speaker,s.source,s.start_ms,s.end_ms,s.text,words_json]).map_err(|e|e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
@@ -572,6 +657,54 @@ mod reliability_tests {
         assert!(next(&db, "m").unwrap().is_none());
         let st = statuses(&db).unwrap();
         assert_eq!(st[0].state, "finishing");
+    }
+
+    #[test]
+    fn accuracy_staging_survives_reopen_and_recovers_partial_enqueue() {
+        let (dir, db) = fixture();
+        store::add_segments(&db, "m", &[segment("original")]).unwrap();
+        enqueue(&db, "m", "system", "them", 0, 32_000, false).unwrap();
+        begin_accuracy(&db, "m", "accuracy-model", Some("en"), "").unwrap();
+        enqueue(&db, "m", "system", "them", 0, 16_000, false).unwrap();
+        let first = next(&db, "m").unwrap().unwrap();
+        assert!(complete(&db, "m", first.id, &[segment("staged")]).unwrap());
+        drop(db);
+
+        let db = store::open_path(&dir.path().join("db")).unwrap();
+        assert!(is_accuracy(&db, "m").unwrap());
+        assert_eq!(uncovered_ranges(&db, "m", "system", 32_000).unwrap(), vec![(16_000, 32_000)]);
+        assert_eq!(store::get_meeting(&db, "m").unwrap().unwrap().segments[0].text, "original");
+        recover_channel(&db, "m", "system", 32_000, None).unwrap();
+        assert!(publish_accuracy(&db, "m").is_err());
+        let tail = next(&db, "m").unwrap().unwrap();
+        assert!(complete(&db, "m", tail.id, &[]).unwrap());
+        db.0.lock().unwrap().execute_batch(
+            "CREATE TEMP TRIGGER block_accuracy_publish BEFORE INSERT ON segments
+             BEGIN SELECT RAISE(ABORT, 'interrupted publish'); END;",
+        ).unwrap();
+        assert!(publish_accuracy(&db, "m").is_err());
+        assert!(is_accuracy(&db, "m").unwrap());
+        assert_eq!(store::get_meeting(&db, "m").unwrap().unwrap().segments[0].text, "original");
+        db.0.lock().unwrap().execute_batch("DROP TRIGGER block_accuracy_publish").unwrap();
+        publish_accuracy(&db, "m").unwrap();
+        publish_accuracy(&db, "m").unwrap();
+        assert!(!is_accuracy(&db, "m").unwrap());
+        let meeting = store::get_meeting(&db, "m").unwrap().unwrap();
+        assert_eq!(meeting.segments.len(), 1);
+        assert_eq!(meeting.segments[0].text, "staged");
+    }
+
+    #[test]
+    fn empty_accuracy_pass_preserves_published_transcript() {
+        let (_dir, db) = fixture();
+        store::add_segments(&db, "m", &[segment("original")]).unwrap();
+        begin_accuracy(&db, "m", "accuracy-model", Some("en"), "").unwrap();
+        enqueue(&db, "m", "system", "them", 0, 16_000, false).unwrap();
+        let job = next(&db, "m").unwrap().unwrap();
+        assert!(complete(&db, "m", job.id, &[]).unwrap());
+        publish_accuracy(&db, "m").unwrap();
+        assert!(!is_accuracy(&db, "m").unwrap());
+        assert_eq!(store::get_meeting(&db, "m").unwrap().unwrap().segments[0].text, "original");
     }
 
     #[test]
