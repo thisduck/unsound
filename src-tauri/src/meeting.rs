@@ -1298,45 +1298,17 @@ fn run_transcribe(
         .as_ref()
         .and_then(|s| s.fallback.clone())
         .map(|(_, path)| asr::Engine::Whisper(path));
-    // Warm the model up front so the first segment of the meeting isn't slow.
+    let mut worker = crate::asr_worker::Worker::default();
     let mut detect_with = None;
-    {
-        let st = app.state::<AppState>();
-        let warmed = match &engine {
-            asr::Engine::Whisper(path) => {
-                if language.is_none() {
-                    detect_with = Some(Detector::Whisper(path.clone()));
-                }
-                st.stt.warmup(path)
-            }
-            asr::Engine::Parakeet(path) | asr::Engine::Qwen3Asr(path) | asr::Engine::Cohere(path) => {
-                st.parakeet.warmup(path)
-            }
-            _ => Ok(()),
-        };
-        if let Err(e) = warmed {
-            eprintln!("[meeting] warmup failed: {e}");
+    if language.is_none() {
+        if let asr::Engine::Whisper(path) = &engine {
+            detect_with = Some(Detector::Whisper(path.clone()));
         }
-        if language.is_none() {
-            if let Some(path) = selection.as_ref().and_then(|s| s.detector()) {
-                detect_with = Some(Detector::Whisper(path.to_path_buf()));
-            }
-            // No Whisper to detect with: Qwen3-ASR names the language it hears.
-            if let (None, asr::Engine::Qwen3Asr(path)) = (&detect_with, &engine) {
-                detect_with = Some(Detector::Qwen3Asr(path.clone()));
-            }
+        if let Some(path) = selection.as_ref().and_then(|s| s.detector()) {
+            detect_with = Some(Detector::Whisper(path.to_path_buf()));
         }
-        // The fallback hears the start of an auto meeting (until detection is
-        // sure), or all of one in a language the model lacks.
-        if let (Some(sel), Some(asr::Engine::Whisper(path))) = (selection.as_ref(), fallback.as_ref()) {
-            let needed = language
-                .as_deref()
-                .is_none_or(|l| sel.route(asr::Heard::Known(l)) == asr::Route::Fallback);
-            if needed {
-                if let Err(e) = st.stt.warmup(path) {
-                    eprintln!("[meeting] fallback warmup failed: {e}");
-                }
-            }
+        if let (None, asr::Engine::Qwen3Asr(path)) = (&detect_with, &engine) {
+            detect_with = Some(Detector::Qwen3Asr(path.clone()));
         }
     }
     let s = settings::load(&app);
@@ -1408,8 +1380,7 @@ fn run_transcribe(
                 Job::Command { samples, at_ms } => {
                     let text = complete_partial(&depth, || {
                         let engine = pick_engine(&mut engine, &mut fallback, selection.as_ref(), &live)?;
-                        asr::transcribe_preview(
-                            asr::Caches::of(&app.state::<AppState>()),
+                        worker.transcribe_preview(
                             engine,
                             &samples,
                             live.language.as_deref(),
@@ -1434,11 +1405,8 @@ fn run_transcribe(
                 Job::Partial { samples, start, utterance, speaker } => {
                     let text = complete_partial(&depth, || {
                         let engine = pick_engine(&mut engine, &mut fallback, selection.as_ref(), &live)?;
-                        let st = app.state::<AppState>();
-                        let caches = asr::Caches::of(&st);
                         if !engine.times_words() {
-                            return asr::transcribe_preview(
-                                caches,
+                            return worker.transcribe_preview(
                                 engine,
                                 &samples,
                                 live.language.as_deref(),
@@ -1449,7 +1417,7 @@ fn run_transcribe(
                         let agreement = previews.entry(speaker).or_default();
                         let skip = ((agreement.begin(utterance, start) - start) as usize).min(samples.len());
                         let origin = start + skip as i64;
-                        let heard = asr::preview_words(caches, engine, &samples[skip..], cancel.clone())?
+                        let heard = worker.preview_words( engine, &samples[skip..], cancel.clone())?
                             .into_iter()
                             .map(|w| live_agreement::TimedWord {
                                 start: origin + w.start_ms * RATE / 1000,
@@ -1507,6 +1475,7 @@ fn run_transcribe(
             let committed=complete_partial(&depth, || {
                 process_finals(
                     &app,
+                    &mut worker,
                     &mut engine,
                     &mut fallback,
                     selection.as_ref(),
@@ -1606,6 +1575,7 @@ fn append_recent_context(buf: &mut String, segs: &[Segment]) {
 #[allow(clippy::too_many_arguments)]
 fn process_finals(
     app: &AppHandle,
+    worker: &mut crate::asr_worker::Worker,
     engine: &mut asr::Engine,
     fallback: &mut Option<asr::Engine>,
     selection: Option<&asr::Selection>,
@@ -1615,12 +1585,11 @@ fn process_finals(
     job_ids: &[i64],
     cancel: Arc<AtomicBool>,
 ) -> Result<bool, String> {
-    maybe_lock_language(app, live, &batch);
+    maybe_lock_language(worker, cancel.clone(), live, &batch);
     let engine = pick_engine(engine, fallback, selection, live)?;
     let pieces: Vec<&[f32]> = batch.iter().map(|p| p.samples.as_slice()).collect();
     let effective_prompt = build_live_prompt(prompt, &live.recent_context);
-    let parts = asr::transcribe_pieces(
-        asr::Caches::of(&app.state::<AppState>()),
+    let parts = worker.transcribe_pieces(
         engine,
         &pieces,
         live.language.as_deref(),
@@ -1746,7 +1715,7 @@ enum Detector {
     Qwen3Asr(PathBuf),
 }
 
-fn maybe_lock_language(app: &AppHandle, live: &mut Live, batch: &[Piece]) {
+fn maybe_lock_language(worker: &mut crate::asr_worker::Worker, cancel: Arc<AtomicBool>, live: &mut Live, batch: &[Piece]) {
     let Some(detector) = live.detect_with.as_ref() else {
         return;
     };
@@ -1757,13 +1726,9 @@ fn maybe_lock_language(app: &AppHandle, live: &mut Live, batch: &[Piece]) {
     if live.detect_buf.len() < 6 * audio::WHISPER_SAMPLE_RATE as usize {
         return;
     }
-    let st = app.state::<AppState>();
     let heard = match detector {
-        Detector::Whisper(path) => stt::detect_language(&st.stt, path, &live.detect_buf),
-        Detector::Qwen3Asr(path) => st
-            .parakeet
-            .transcribe_with(path, &live.detect_buf, None, None, None)
-            .map(|out| out.language),
+        Detector::Whisper(path) => worker.detect_language(path, false, &live.detect_buf, cancel),
+        Detector::Qwen3Asr(path) => worker.detect_language(path, true, &live.detect_buf, cancel),
     };
     match heard {
         Ok(Some(lang)) => {

@@ -14,13 +14,18 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 
 pub struct Moonshine {
-    rec: MoonshineRecognizer,
+    pub(crate) dir: PathBuf,
+    rec: Option<MoonshineRecognizer>,
 }
 
 impl Moonshine {
     /// Build from a downloaded Moonshine bundle directory (the five files the
     /// registry entry pulls in).
-    pub fn new(dir: &Path) -> Result<Self, String> {
+    pub fn new(dir: &Path) -> Self {
+        Self { dir: dir.to_owned(), rec: None }
+    }
+
+    fn load(dir: &Path) -> Result<MoonshineRecognizer, String> {
         let p = |f: &str| dir.join(f).to_string_lossy().to_string();
         let config = MoonshineConfig {
             preprocessor: p("preprocess.onnx"),
@@ -30,17 +35,19 @@ impl Moonshine {
             tokens: p("tokens.txt"),
             ..Default::default()
         };
-        let rec = MoonshineRecognizer::new(config).map_err(|e| e.to_string())?;
-        Ok(Self { rec })
+        MoonshineRecognizer::new(config).map_err(|e| e.to_string())
     }
 
     /// Transcribe 16 kHz mono samples to text (empty if nothing recognized).
-    pub fn transcribe(&mut self, samples: &[f32]) -> String {
-        self.rec
+    pub fn transcribe(&mut self, samples: &[f32]) -> Result<String, String> {
+        if self.rec.is_none() {
+            self.rec = Some(Self::load(&self.dir)?);
+        }
+        Ok(self.rec.as_mut().unwrap()
             .transcribe(crate::audio::WHISPER_SAMPLE_RATE, samples)
             .text
             .trim()
-            .to_string()
+            .to_string())
     }
 }
 
@@ -93,13 +100,12 @@ fn engine_for(info: &ModelInfo, path: PathBuf) -> Result<Engine, String> {
         SttEngine::Parakeet => Engine::Parakeet(path),
         SttEngine::Qwen3Asr => Engine::Qwen3Asr(path),
         SttEngine::Cohere => Engine::Cohere(path),
-        SttEngine::Moonshine => Engine::Moonshine(Moonshine::new(&path)?),
+        SttEngine::Moonshine => Engine::Moonshine(Moonshine::new(&path)),
     })
 }
 
 /// Resolve the selected STT model id into a ready engine, ignoring language.
-/// For Moonshine this loads the recognizer, so call it on the thread that
-/// will use it.
+/// Moonshine loads its recognizer on first inference.
 pub fn resolve(app: &AppHandle, model_id: &str) -> Result<Engine, String> {
     #[cfg(feature = "automation")]
     if let Some(fixture) = crate::meeting_fixture::for_model(app, model_id) {
@@ -384,7 +390,7 @@ pub fn transcribe_parts_checked(
             Ok(text_part(text, samples.len()))
         }
         Engine::Moonshine(m) => {
-            let text = stt::drop_wrong_script_fragment(&stt::sanitize_unscored(&m.transcribe(samples)), language)
+            let text = stt::drop_wrong_script_fragment(&stt::sanitize_unscored(&m.transcribe(samples)?), language)
                 .trim()
                 .to_string();
             Ok(text_part(text, samples.len()))
@@ -539,7 +545,7 @@ pub fn transcribe_text(
         Engine::Parakeet(path) => transcribe_cpp_text(caches, path, samples, None, None, None),
         Engine::Qwen3Asr(path) => transcribe_cpp_text(caches, path, samples, language, initial_prompt, None),
         Engine::Cohere(path) => transcribe_cpp_text(caches, path, samples, language, None, None),
-        Engine::Moonshine(m) => Ok(m.transcribe(samples)),
+        Engine::Moonshine(m) => m.transcribe(samples),
     }
 }
 

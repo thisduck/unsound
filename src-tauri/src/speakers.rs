@@ -857,7 +857,7 @@ fn agglomerate(sim0: &[f32], n: usize, target: Option<usize>, threshold: f32) ->
 // ---- neural frame-level diarization (Sortformer + Pyannote) -----------------
 
 /// One frame-diarized speaker turn in milliseconds on the channel clock.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SpeakerTurn {
     pub start_ms: i64,
     pub end_ms: i64,

@@ -1,5 +1,8 @@
 mod agent;
 mod asr;
+mod asr_worker;
+#[doc(hidden)]
+pub use asr_worker::dispatch as dispatch_asr_worker;
 pub mod audio;
 pub mod audio_prep;
 pub mod audiofile;
