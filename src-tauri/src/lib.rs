@@ -493,13 +493,8 @@ fn cleanup_config_key(
     target_lang: Option<&str>,
     transliterate: bool,
 ) -> String {
-    let style_sig = style
-        .map(|s| format!("{}\x1f{}\x1f{}\x1f{}", s.id, s.notes, s.lowercase, s.samples.join("\x1e")))
-        .unwrap_or_default();
-    format!(
-        "{model_id}\0{system_prompt}\0{style_sig}\0{}\0{transliterate}",
-        target_lang.unwrap_or(""),
-    )
+    serde_json::to_string(&(model_id, system_prompt, style, target_lang, transliterate))
+        .expect("cleanup settings contain only JSON values")
 }
 
 // Both the editor and shortcut must validate even a completed speculative draft.

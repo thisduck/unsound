@@ -96,9 +96,9 @@ pub struct PrecleanSlot {
 }
 
 impl PrecleanSlot {
-    fn begin(&self) -> Option<Option<String>> {
+    fn begin(&self, raw: &str) -> Option<Option<String>> {
         let mut s = self.state.lock().unwrap();
-        if s.busy {
+        if s.busy || s.result.as_ref().is_some_and(|r| r.complete && r.raw == raw) {
             return None;
         }
         s.busy = true;
@@ -495,34 +495,8 @@ fn run_live(
                 let heard = stretches.text();
                 if !heard.is_empty() && !stop.load(Ordering::Relaxed) {
                     let _ = app.emit("dictation-live", serde_json::json!({ "takeId": take_id, "text": heard }));
-                    // Pre-clean the stretches so far on the local LLM (abortable
-                    // within one decode step on key release) so the final pass
-                    // either hits 0 ms (no tail) or verifies this draft in giant
-                    // speculative batches.
                     if ok {
-                        if let (Some(cfg), Some(slot)) = (&preclean_cfg, &preclean_slot) {
-                            if let Some(prior) = slot.begin() {
-                                let res = llm::cleanup(
-                                    &mut |_| {},
-                                    &st.llm,
-                                    &cfg.model,
-                                    &cfg.system_prompt,
-                                    &heard,
-                                    cfg.style.as_ref(),
-                                    cfg.target_lang.as_deref(),
-                                    cfg.transliterate,
-                                    prior.as_deref(),
-                                    Some(&stop),
-                                );
-                                match res {
-                                    Ok(cleaned) => {
-                                        let complete = !stop.load(Ordering::Relaxed);
-                                        slot.land(cfg.config_key.clone(), heard, cleaned, complete);
-                                    }
-                                    Err(_) => slot.cancel_or_fail(),
-                                }
-                            }
-                        }
+                        preclean(&st.llm, &preclean_cfg, &preclean_slot, heard, &stop);
                     }
                 }
                 continue;
@@ -551,8 +525,30 @@ fn run_live(
             let text = join_heard(&heard, &text);
             if !text.is_empty() && !stop.load(Ordering::Relaxed) {
                 let _ = app.emit("dictation-live", serde_json::json!({ "takeId": take_id, "text": text }));
+                if cacheable {
+                    preclean(&st.llm, &preclean_cfg, &preclean_slot, text, &stop);
+                }
             }
         }
+    }
+}
+
+fn preclean(
+    state: &llm::LlmState,
+    config: &Option<PrecleanConfig>,
+    slot: &Option<Arc<PrecleanSlot>>,
+    raw: String,
+    stop: &AtomicBool,
+) {
+    let (Some(cfg), Some(slot)) = (config, slot) else { return };
+    if stop.load(Ordering::Relaxed) { return; }
+    let Some(prior) = slot.begin(&raw) else { return };
+    match llm::cleanup(
+        &mut |_| {}, state, &cfg.model, &cfg.system_prompt, &raw, cfg.style.as_ref(),
+        cfg.target_lang.as_deref(), cfg.transliterate, prior.as_deref(), Some(stop),
+    ) {
+        Ok(cleaned) => slot.land(cfg.config_key.clone(), raw, cleaned, !stop.load(Ordering::Relaxed)),
+        Err(_) => slot.cancel_or_fail(),
     }
 }
 
@@ -790,8 +786,8 @@ mod tests {
     #[test]
     fn preclean_slot_settles_in_flight_work_and_hands_over_prior_draft() {
         let slot = Arc::new(PrecleanSlot::default());
-        assert_eq!(slot.begin(), Some(None));
-        assert_eq!(slot.begin(), None, "one preclean at a time");
+        assert_eq!(slot.begin("first part"), Some(None));
+        assert_eq!(slot.begin("other"), None, "one preclean at a time");
         let waiter = {
             let s = slot.clone();
             std::thread::spawn(move || s.settle())
@@ -803,7 +799,8 @@ mod tests {
         assert_eq!(res.cleaned, "First part.");
         assert!(res.complete);
         // Next stretch receives the previous cleaned text as its prior draft.
-        assert_eq!(slot.begin(), Some(Some("First part.".into())));
+        assert_eq!(slot.begin("first part"), None, "skip repeated captions");
+        assert_eq!(slot.begin("first part plus"), Some(Some("First part.".into())));
         slot.cancel_or_fail();
     }
 
