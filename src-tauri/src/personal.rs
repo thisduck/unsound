@@ -91,7 +91,7 @@ mod tests {
         }
         assert!(confirm(&mut s, &mut pending, pair("use DeepSeek")));
         assert_eq!(
-            crate::corrections::apply("use deep seek now", &s.learned),
+            crate::corrections::apply("use deep seek now", &[], &s.learned),
             "use DeepSeek now"
         );
         s.dictionary.append(&mut s.learned);

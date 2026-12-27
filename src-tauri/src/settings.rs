@@ -345,7 +345,7 @@ fn dictation_learning_is_opt_in_and_keeps_private_terms_out_of_asr_prompts() {
     write_settings(path.clone(), &settings).unwrap();
     let mut saved = read_settings(path.clone());
     assert!(saved.learn_edits);
-    assert_eq!(crate::corrections::apply("use deep seek", &saved.learned), "use DeepSeek");
+    assert_eq!(crate::corrections::apply("use deep seek", &[], &saved.learned), "use DeepSeek");
     assert!(crate::glossary::for_settings(&saved).is_none());
     saved.learned.clear();
     write_settings(path.clone(), &saved).unwrap();

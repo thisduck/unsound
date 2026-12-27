@@ -510,11 +510,9 @@ fn final_cleanup(
     mut stream: impl FnMut(&str),
 ) -> Result<String, String> {
     let state = app.state::<AppState>();
-    let mut settings = settings::load(app);
-    if matches!(model, llm::Model::Local(_)) {
-        settings.dictionary.append(&mut settings.learned);
-    }
-    let text = corrections::apply(raw, &settings.dictionary);
+    let settings = settings::load(app);
+    let learned = if matches!(model, llm::Model::Local(_)) { &settings.learned[..] } else { &[] };
+    let text = corrections::apply(raw, &settings.dictionary, learned);
     let draft = take_id
         .and_then(|id| state.pending_precleans.take(id))
         .and_then(|slot| slot.settle())
@@ -534,7 +532,7 @@ fn final_cleanup(
             draft.as_ref().map(|p| p.cleaned.as_str()), None,
         )?
     };
-    let result = if buffer { guard::validate(&text, cleaned) } else { cleaned };
+    let result = if buffer { guard::validate(&text, cleaned, style.is_some_and(|s| s.lowercase)) } else { cleaned };
     if buffer || complete.is_some() {
         emit(&result);
     }

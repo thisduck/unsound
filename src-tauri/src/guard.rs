@@ -30,6 +30,7 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 fn anchor(word: &str) -> Option<Anchor<'_>> {
     let lower = word.to_ascii_lowercase().replace('’', "'");
     match lower.as_str() {
+        "ok" => return None,
         "cannot" | "not" | "don't" | "dont" | "can't" | "cant" | "won't" | "wont" | "isn't"
         | "isnt" | "wasn't" | "wasnt" | "aren't" | "arent" | "weren't" | "werent" | "didn't"
         | "didnt" | "doesn't" | "doesnt" | "shouldn't" | "shouldnt" | "wouldn't" | "wouldnt"
@@ -177,16 +178,40 @@ fn repaired(raw: &[&str], i: usize, cleaned: &[&str]) -> bool {
 
 /// Require the protected details in order, including repeated occurrences.
 /// Inserted list markers and other extra text don't consume a required detail.
-pub fn validate(raw: &str, cleaned: String) -> String {
+pub fn validate(raw: &str, cleaned: String, lowercase: bool) -> String {
     if !risky(raw) {
         return cleaned;
     }
     let source: Vec<_> = words(raw).collect();
     let output: Vec<_> = words(&cleaned).collect();
-    let mut remaining = output.iter().filter_map(|w| anchor(w));
+    let negatives = |tokens: &[&str]| {
+        tokens
+            .iter()
+            .filter(|w| matches!(anchor(w), Some(Anchor::Negative(_))))
+            .count()
+    };
+    if negatives(&output) > negatives(&source) {
+        return raw.to_owned();
+    }
+    let mut remaining = output.iter();
     for (i, word) in source.iter().enumerate() {
         if let Some(expected) = anchor(word) {
-            if !repaired(&source, i, &output) && !remaining.any(|a| matches_anchor(&expected, &a)) {
+            if matches!(expected, Anchor::Condition(_) | Anchor::Negative(_))
+                && i > 0
+                && source[i - 1].eq_ignore_ascii_case(word)
+            {
+                continue;
+            }
+            if repaired(&source, i, &output) {
+                continue;
+            }
+            let folded = lowercase
+                && matches!(expected, Anchor::Literal(_))
+                && !word.contains(['/', '\\', '@', '=', '_', '.']);
+            if !remaining.any(|w| {
+                (folded && w.eq_ignore_ascii_case(word))
+                    || anchor(w).is_some_and(|a| matches_anchor(&expected, &a))
+            }) {
                 return raw.to_owned();
             }
         }
@@ -201,6 +226,7 @@ mod tests {
     #[test]
     fn lost_or_changed_details_revert_to_verbatim() {
         for (raw, bad) in [
+            ("deploy if ready", "Don’t deploy if ready."),
             ("um don't deploy", "Deploy."),
             ("Never push without approval", "Never push."),
             ("Only if ready", "If ready."),
@@ -221,7 +247,7 @@ mod tests {
             ("Don't remove the voice feature; enhance it", "Enhance it."),
         ] {
             assert!(risky(raw), "{raw}");
-            assert_eq!(validate(raw, bad.into()), raw);
+            assert_eq!(validate(raw, bad.into(), false), raw);
         }
     }
 
@@ -232,6 +258,7 @@ mod tests {
                 "um don’t use v1.2.3 unless ready",
                 "Do not use `v1.2.3` unless ready.",
             ),
+            ("OK if, if ready", "If ready."),
             ("if ready pay 1000", "If ready, pay 1,000."),
             ("don't touch user_id", "Don't touch `user_id`."),
             ("never deploy v1.2", "**Never** deploy **v1.2**."),
@@ -248,14 +275,24 @@ mod tests {
             ),
         ] {
             assert!(risky(raw));
-            assert_eq!(validate(raw, good.into()), good);
+            assert_eq!(validate(raw, good.into(), false), good);
         }
+    }
+
+    #[test]
+    fn lowercase_style_preserves_cleanup_but_protects_paths() {
+        assert_eq!(
+            validate("Um call the API", "call the api".into(), true),
+            "call the api"
+        );
+        let path = "Open src/Foo.rs";
+        assert_eq!(validate(path, "open src/foo.rs".into(), true), path);
     }
 
     #[test]
     fn unbuffered_text_passes_through() {
         let raw = "um hello there";
         assert!(!risky(raw));
-        assert_eq!(validate(raw, "Hello!".into()), "Hello!");
+        assert_eq!(validate(raw, "Hello!".into(), false), "Hello!");
     }
 }

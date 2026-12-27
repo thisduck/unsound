@@ -1,13 +1,24 @@
 //! Local, single-pass corrections for raw dictation before model cleanup.
 use crate::settings::DictEntry;
 
+fn word_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut cursor = 0;
+    text.split_whitespace()
+        .map(|word| {
+            let start = cursor + text[cursor..].find(word).unwrap();
+            cursor = start + word.len();
+            start..cursor
+        })
+        .collect()
+}
+
 fn word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
 /// Apply literal dictionary phrases first. Process only the gaps so a user's
 /// replacement can neither be overridden nor trigger a cascade.
-pub fn apply(text: &str, entries: &[DictEntry]) -> String {
+pub fn apply(text: &str, entries: &[DictEntry], learned: &[DictEntry]) -> String {
     let lower = text.to_ascii_lowercase();
     let mut matches = Vec::new();
     let mut terms = Vec::new();
@@ -28,6 +39,52 @@ pub fn apply(text: &str, entries: &[DictEntry]) -> String {
             let end = start + from.len();
             if !text[..start].ends_with(word) && !text[end..].starts_with(word) {
                 matches.push((start, end, to));
+            }
+        }
+    }
+    if !learned.is_empty() {
+        // Learned pairs include unchanged context. Match that context without
+        // copying its capitalization or punctuation into the next take.
+        let tokens = |s: &str| {
+            s.split_whitespace()
+                .map(|w| w.trim_matches([',', '.', '?', '!']).to_ascii_lowercase())
+                .collect::<Vec<_>>()
+        };
+        let words = tokens(text);
+        let original = word_ranges(text);
+        for pair in learned {
+            let from = tokens(&pair.from);
+            let to = tokens(&pair.to);
+            let left = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+            let right = from[left..]
+                .iter()
+                .rev()
+                .zip(to[left..].iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if left + right >= from.len().min(to.len()) {
+                continue;
+            }
+            let target = word_ranges(&pair.to);
+            let replacement = pair.to[target[left].start..target[to.len() - right - 1].end]
+                .trim_matches([',', '.', '?', '!']);
+            for (i, window) in words.windows(from.len()).enumerate() {
+                if window != from
+                    || original[i..i + from.len() - 1]
+                        .iter()
+                        .any(|w| text[w.clone()].ends_with(['.', '?', '!']))
+                {
+                    continue;
+                }
+                let start = original[i + left].start;
+                let end = original[i + from.len() - right - 1].end;
+                let end = start
+                    + text[start..end]
+                        .trim_end_matches([',', '.', '?', '!'])
+                        .len();
+                if start < end && !matches.iter().any(|&(a, b, _)| a < end && b > start) {
+                    matches.push((start, end, replacement));
+                }
             }
         }
     }
@@ -176,6 +233,26 @@ fn one_edit(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn apply(text: &str, entries: &[DictEntry]) -> String {
+        super::apply(text, entries, &[])
+    }
+
+    #[test]
+    fn learned_context_is_not_retyped() {
+        let pairs = [entry(
+            "Please use deep seek, now.",
+            "Please use DeepSeek, now.",
+        )];
+        assert_eq!(
+            super::apply("please USE deep seek now!", &[], &pairs),
+            "please USE DeepSeek now!"
+        );
+        assert_eq!(
+            super::apply("please use deep seek. Now!", &[], &pairs),
+            "please use deep seek. Now!"
+        );
+    }
 
     fn entry(from: &str, to: &str) -> DictEntry {
         DictEntry {
