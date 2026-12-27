@@ -112,7 +112,7 @@ fn complete(app: &AppHandle, id: &str, count: usize) -> Result {
     let n = crate::audio_store::sample_count(&crate::audio_store::mic_path(app, id)?)?;
     let pcm = crate::audio_store::read_samples(&crate::audio_store::mic_path(app, id)?, 0, n)?;
     ensure(
-        pcm.iter().all(|s| (*s - 0.25).abs() < 0.0001),
+        pcm.iter().enumerate().all(|(i,s)| (*s - fixture::sample(i)).abs() < 0.0001),
         "saved PCM was corrupted",
     )?;
     ensure(

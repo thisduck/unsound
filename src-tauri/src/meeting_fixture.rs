@@ -19,13 +19,19 @@ pub struct Fixture {
     timeout_ms: AtomicU64,
 }
 
+// A constant offset is silence after ASR removes DC. Use a 200 Hz
+// pulse train that survives conditioning and can be checked sample for sample.
+pub fn sample(index: usize) -> f32 {
+    if index % 80 < 8 { 0.25 } else { -0.25 }
+}
+
 impl Fixture {
     pub fn feed(&self) -> Result<(), String> {
         let mut queue = self.audio.lock().unwrap();
         if queue.len() == 4 {
             return Err("fixture audio buffer is full".into());
         }
-        queue.push_back((vec![0.25; 16_000], Vec::new()));
+        queue.push_back(((0..16_000).map(sample).collect(), Vec::new()));
         Ok(())
     }
 
@@ -40,7 +46,7 @@ impl Fixture {
         if queue.len() == 4 {
             return Err("fixture audio buffer is full".into());
         }
-        queue.push_back((vec![0.25; 16_000], Vec::new()));
+        queue.push_back(((0..16_000).map(sample).collect(), Vec::new()));
         self.disconnected.store(true, Ordering::SeqCst);
         Ok(())
     }
