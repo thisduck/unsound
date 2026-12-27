@@ -111,6 +111,8 @@ fn restart_transcription(
     }
     tx.execute("DELETE FROM accuracy_segments WHERE meeting_id=?1", [id])
         .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM meeting_scans WHERE meeting_id=?1", [id])
+        .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM transcription_jobs WHERE meeting_id=?1", [id])
         .map_err(|e| e.to_string())?;
     tx.execute(
@@ -258,6 +260,22 @@ pub fn statuses(db: &Db) -> Result<Vec<Status>, String> {
         })
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
+// Saved PCM can extend past the last VAD decision. Only record a scan
+// after every speech range has been durably queued, including a silent tail.
+pub fn mark_scanned(db: &Db, id: &str, source: &str, samples: i64) -> Result<(), String> {
+    db.0.lock().unwrap().execute(
+        "INSERT OR REPLACE INTO meeting_scans(meeting_id,source,samples) VALUES(?1,?2,?3)",
+        params![id, source, samples],
+    ).map(|_| ()).map_err(|e| e.to_string())
+}
+
+pub fn scanned(db: &Db, id: &str, source: &str, samples: i64) -> Result<bool, String> {
+    db.0.lock().unwrap().query_row(
+        "SELECT EXISTS(SELECT 1 FROM meeting_scans WHERE meeting_id=?1 AND source=?2 AND samples=?3)",
+        params![id, source, samples], |row| row.get(0),
+    ).map_err(|e| e.to_string())
 }
 
 pub fn saved(db: &Db, id: &str, source: &str, samples: i64) -> Result<(), String> {
@@ -673,6 +691,21 @@ mod reliability_tests {
         assert!(next(&db, "m").unwrap().is_none());
         let st = statuses(&db).unwrap();
         assert_eq!(st[0].state, "finishing");
+    }
+
+    #[test]
+    fn completed_scan_survives_restart_but_not_new_audio_or_an_accuracy_pass() {
+        let (dir, db) = fixture();
+        saved(&db, "m", "mic", 16000).unwrap();
+        assert!(!scanned(&db, "m", "mic", 16000).unwrap());
+        mark_scanned(&db, "m", "mic", 16000).unwrap();
+        drop(db);
+        let db = store::open_path(&dir.path().join("db")).unwrap();
+        assert!(scanned(&db, "m", "mic", 16000).unwrap());
+        assert!(!scanned(&db, "m", "system", 16000).unwrap());
+        assert!(!scanned(&db, "m", "mic", 32000).unwrap());
+        begin_accuracy(&db, "m", "accuracy-model", None, "").unwrap();
+        assert!(!scanned(&db, "m", "mic", 16000).unwrap());
     }
 
     #[test]

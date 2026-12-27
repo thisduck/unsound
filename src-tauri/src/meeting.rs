@@ -397,6 +397,9 @@ fn recover_audio_with_vad(
         audio_store::repair(&path)?;
         let samples = audio_store::sample_count(&path)?;
         total = total.max(samples);
+        if meeting_work::scanned(&db, id, source, samples)? {
+            continue;
+        }
         if vad_complete {
             // Live Silero VAD already scanned and flushed every saved sample of
             // this channel; do not force-enqueue VAD-rejected silence gaps.
@@ -410,6 +413,7 @@ fn recover_audio_with_vad(
         } else {
             meeting_work::saved(&db, id, source, samples)?;
         }
+        meeting_work::mark_scanned(&db, id, source, samples)?;
     }
     if let Some(m) = store::get_meeting(&db, id)? {
         if let Some(start) = crate::util::unix_ms_from_iso(&m.started_at) {
@@ -2341,6 +2345,7 @@ fn enqueue_wav_with_vad(
             }
         }
     }
+    meeting_work::mark_scanned(db, meeting_id, source, total)?;
     Ok(enqueued)
 }
 

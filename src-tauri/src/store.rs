@@ -547,6 +547,15 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             ALTER TABLE segments ADD COLUMN corrected INTEGER NOT NULL DEFAULT 0;
             PRAGMA user_version=11; COMMIT;")?;
     }
+    if version < 12 {
+        conn.execute_batch("BEGIN;
+            CREATE TABLE meeting_scans (
+                meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+                source TEXT NOT NULL, samples INTEGER NOT NULL,
+                PRIMARY KEY(meeting_id,source)
+            );
+            PRAGMA user_version=12; COMMIT;")?;
+    }
 
     Ok(())
 }
@@ -1964,7 +1973,8 @@ mod tests {
             let conn = Connection::open(&path).unwrap();
             migrate(&conn).unwrap();
             conn.execute_batch(
-                "DROP TABLE meeting_enrichment;
+                "DROP TABLE meeting_scans;
+                 DROP TABLE meeting_enrichment;
                  DROP TABLE accuracy_segments;
                  ALTER TABLE segments DROP COLUMN corrected;
                  ALTER TABLE segments DROP COLUMN polished;
@@ -1980,7 +1990,7 @@ mod tests {
         }
         let db = open_path(&path).unwrap();
         let version: i64 = db.0.lock().unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         let accuracy: bool = db.0.lock().unwrap().query_row(
             "SELECT accuracy FROM meeting_work WHERE meeting_id='m'", [], |r| r.get(0),
         ).unwrap();
