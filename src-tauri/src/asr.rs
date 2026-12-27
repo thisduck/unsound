@@ -64,7 +64,57 @@ pub enum Engine {
     Moonshine(Moonshine),
 }
 
+/// A completed caption belongs to one take. Keep the actual inference input
+/// so a late consonant, resampler flush or different route forces a new pass.
+pub struct Preview {
+    engine: std::mem::Discriminant<Engine>,
+    path: PathBuf,
+    language: Option<String>,
+    prompt: Option<String>,
+    audio: Vec<f32>,
+    text: String,
+}
+
+impl Preview {
+    pub fn new(engine: &Engine, language: Option<&str>, prompt: Option<&str>, audio: Vec<f32>, text: String) -> Option<Self> {
+        Some(Self {
+            engine: std::mem::discriminant(engine),
+            path: engine.preview_path()?.to_owned(),
+            language: language.map(str::to_owned),
+            prompt: prompt.map(str::to_owned),
+            audio,
+            text,
+        })
+    }
+
+    pub fn verified(self, engine: &Engine, language: Option<&str>, prompt: Option<&str>, audio: &[f32]) -> Option<String> {
+        (self.engine == std::mem::discriminant(engine)
+            && self.path == engine.preview_path()?
+            && self.language.as_deref() == language
+            && self.prompt.as_deref() == prompt
+            && self.audio.len() == audio.len()
+            && self.audio.iter().zip(audio).all(|(a, b)| a.to_bits() == b.to_bits()))
+            .then_some(self.text)
+    }
+}
+
+/// Noise gates can append digital silence indefinitely. Keep 200 ms of it
+/// after the last nonzero sample. Even the quietest nonzero sound is retained.
+pub fn caption_input(samples: &[f32]) -> &[f32] {
+    let Some(last) = samples.iter().rposition(|&s| s != 0.0) else { return samples };
+    &samples[..samples.len().min(last + 1 + 3200)]
+}
+
 impl Engine {
+    fn preview_path(&self) -> Option<&Path> {
+        match self {
+            #[cfg(feature = "automation")]
+            Engine::Fixture(_) => None,
+            Engine::Whisper(p) | Engine::Parakeet(p) | Engine::Qwen3Asr(p) | Engine::Cohere(p) => Some(p),
+            Engine::Moonshine(m) => Some(&m.dir),
+        }
+    }
+
     /// Whether the meeting pipeline lays consecutive pieces on one buffer.
     /// Whisper's encoder costs the same for 3 s as for 30 s, so batching pays.
     /// Parakeet's cost scales with the audio, and joining unrelated pieces
@@ -555,6 +605,28 @@ mod tests {
 
     fn langs(codes: &[&str]) -> Vec<String> {
         codes.iter().map(|c| c.to_string()).collect()
+    }
+
+    #[test]
+    fn preview_requires_matching_route_hints_and_every_audio_sample() {
+        let engine = Engine::Whisper("a".into());
+        let mut audio = vec![0.1; 1600];
+        audio.extend([0.; 3600]);
+        let candidate = || Preview::new(&engine, Some("en"), Some("name"), caption_input(&audio).to_vec(), "hello".into()).unwrap();
+        let check = |e: &Engine, lang, prompt, samples: &[f32]| candidate().verified(e, lang, prompt, caption_input(samples));
+        let mut final_audio = audio.clone();
+        final_audio.extend([0.; 2900]);
+        assert_eq!(check(&engine, Some("en"), Some("name"), &final_audio).as_deref(), Some("hello"));
+        for other in [Engine::Whisper("b".into()), Engine::Parakeet("a".into())] {
+            assert!(check(&other, Some("en"), Some("name"), &audio).is_none());
+        }
+        assert!(check(&engine, None, Some("name"), &audio).is_none());
+        assert!(check(&engine, Some("en"), None, &audio).is_none());
+        final_audio[0] = 0.2;
+        assert!(check(&engine, Some("en"), Some("name"), &final_audio).is_none());
+        final_audio[0] = audio[0];
+        final_audio.push(0.000001);
+        assert!(check(&engine, Some("en"), Some("name"), &final_audio).is_none());
     }
 
     #[test]

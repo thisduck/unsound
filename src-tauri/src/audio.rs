@@ -754,6 +754,27 @@ mod reliability_tests {
     }
 
     #[test]
+    fn caption_reuse_checks_the_drained_recording_including_late_audio() {
+        use crate::asr::{caption_input, Engine, Preview};
+        let engine = Engine::Whisper("model".into());
+        for (late, expected) in [(0.0, Some("hello")), (0.01, None)] {
+            let state = AudioState::default();
+            let buffer = disconnected(&state);
+            state.active.lock().unwrap().as_mut().unwrap().owner = Owner::Dictation;
+            buffer.lock().unwrap().extend([0.1, -0.1].repeat(4000));
+            buffer.lock().unwrap().extend([0.; 3200]);
+            let live = snapshot_16k(&state);
+            let preview = Preview::new(&engine, None, None, caption_input(&live).to_vec(), "hello".into()).unwrap();
+            buffer.lock().unwrap().extend([late; 1600]);
+            assert_eq!(snapshot_from(&state, live.len()), vec![late; 1600]);
+            stop_recording(&state).unwrap();
+            let saved = state.last_recording.lock().unwrap();
+            assert_eq!(saved.len(), 12800);
+            assert_eq!(preview.verified(&engine, None, None, caption_input(&saved)).as_deref(), expected);
+        }
+    }
+
+    #[test]
     fn shutdown_keeps_samples_from_the_final_device_callback() {
         let state = AudioState::default();
         let buffer = disconnected(&state);

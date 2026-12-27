@@ -279,10 +279,11 @@ async fn transcribe(
         let samples = &recording.samples;
         // Speech up to the last pause was transcribed while recording; only
         // the audio after it is left.
-        let (cut, heard) = recording.stretches.map(|s| s.settle()).unwrap_or_default();
+        let (cut, heard) = recording.stretches.as_ref().map(|s| s.settle()).unwrap_or_default();
         let cut = cut.min(samples.len());
         if cut == 0 {
-            return transcribe_take(&worker_app, &model_id, language.as_deref(), samples, initial_prompt.as_deref());
+            let preview = recording.stretches.and_then(|s| s.take_preview());
+            return transcribe_take(&worker_app, &model_id, language.as_deref(), samples, initial_prompt.as_deref(), preview);
         }
         let tail = &samples[cut..];
         let rate = audio::WHISPER_SAMPLE_RATE as f32;
@@ -290,7 +291,7 @@ async fn transcribe(
         let rest = if tail.len() < 1600 || !dictation::has_speech(&worker_app, tail) {
             String::new()
         } else {
-            transcribe_take(&worker_app, &model_id, language.as_deref(), tail, initial_prompt.as_deref())?
+            transcribe_take(&worker_app, &model_id, language.as_deref(), tail, initial_prompt.as_deref(), None)?
         };
         Ok(dictation::join_heard(&heard, &rest))
     })
@@ -317,6 +318,7 @@ fn transcribe_take(
     language: Option<&str>,
     samples: &[f32],
     initial_prompt: Option<&str>,
+    preview: Option<asr::Preview>,
 ) -> Result<String, String> {
     if samples.len() >= 1600 && !dictation::has_speech(app, samples) {
         return Ok(String::new());
@@ -326,6 +328,11 @@ fn transcribe_take(
         return cloud::transcribe(m, samples, language, initial_prompt);
     }
     let (mut engine, language) = asr::resolve_for_take(app, model_id, language, samples)?;
+    if let Some(preview) = preview {
+        if let Some(text) = preview.verified(&engine, language.as_deref(), initial_prompt, asr::caption_input(samples)) {
+            return Ok(text);
+        }
+    }
     let st = app.state::<AppState>();
     asr::transcribe_text(asr::Caches::of(&st), &mut engine, samples, language.as_deref(), initial_prompt)
 }
@@ -422,7 +429,7 @@ async fn transcribe_file(
     let initial_prompt = vocab_prompt(&app);
     let worker_app = app.clone();
     let text = tauri::async_runtime::spawn_blocking(move || {
-        transcribe_take(&worker_app, &model_id, language.as_deref(), &samples, initial_prompt.as_deref())
+        transcribe_take(&worker_app, &model_id, language.as_deref(), &samples, initial_prompt.as_deref(), None)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1506,7 +1513,7 @@ fn command_up(app: &AppHandle) {
             } else {
                 model
             };
-            transcribe_take(&app, &model, None, &samples, vocab_prompt(&app).as_deref())
+            transcribe_take(&app, &model, None, &samples, vocab_prompt(&app).as_deref(), None)
         })();
         match text {
             Ok(t) if !t.trim().is_empty() => {

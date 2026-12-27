@@ -25,6 +25,7 @@ use tauri::{AppHandle, Emitter, Manager};
 /// the gap also stretches to twice the last pass, keeping the GPU at most half
 /// busy on long takes.
 const CAPTION_GAP_MS: u64 = 600;
+const FIRST_CAPTION_MS: u64 = 320;
 /// Voiced audio needed before trying to detect the language — judging a
 /// silent lead-in or room noise gives a confident but meaningless guess.
 const DETECT_MIN_VOICED_SECS: f32 = 1.5;
@@ -178,6 +179,7 @@ struct StretchState {
     /// Samples (16 kHz) before this are transcribed.
     cut: usize,
     text: Vec<String>,
+    preview: Option<asr::Preview>,
     busy: bool,
     /// The take ended, or a stretch failed: start no more.
     closed: bool,
@@ -203,6 +205,7 @@ impl Stretches {
                 if !t.is_empty() {
                     s.text.push(t);
                 }
+                s.preview = None;
                 s.cut = end;
             }
             Err(e) => {
@@ -212,6 +215,17 @@ impl Stretches {
         }
         s.busy = false;
         self.landed.notify_all();
+    }
+
+    fn remember(&self, preview: Option<asr::Preview>) {
+        let mut s = self.state.lock().unwrap();
+        if !s.closed && s.cut == 0 {
+            s.preview = preview;
+        }
+    }
+
+    pub fn take_preview(&self) -> Option<asr::Preview> {
+        self.state.lock().unwrap().preview.take()
     }
 
     fn close(&self) {
@@ -414,7 +428,7 @@ fn run_live(
     let mut language = language;
     let prompt = initial_prompt.as_deref();
     let mut next_detect = Instant::now();
-    let mut next_caption = Instant::now() + Duration::from_millis(CAPTION_GAP_MS);
+    let mut next_caption = Instant::now() + Duration::from_millis(FIRST_CAPTION_MS);
     let mut next_cut_check = Instant::now();
     let mut scan = PauseScan::default();
     while !stop.load(Ordering::Relaxed) && (!matches!(captions, Captions::Off) || detect_with.is_some()) {
@@ -524,9 +538,16 @@ fn run_live(
             continue;
         }
         // Abandoned when the take ends, so the final pass never waits on it.
-        let result = asr::transcribe_preview(asr::Caches::of(&st), engine, tail, language.as_deref(), prompt, stop.clone());
+        let cacheable = cut == 0 && settled && stretches.is_some() && tail.len() <= 16_000 * 6;
+        let input = if cacheable { asr::caption_input(tail) } else { tail };
+        let result = asr::transcribe_preview(asr::Caches::of(&st), engine, input, language.as_deref(), prompt, stop.clone());
         next_caption = next_caption.max(Instant::now() + now.elapsed() * 2);
         if let Ok(text) = result {
+            if cacheable && !text.is_empty() && !stop.load(Ordering::Relaxed) {
+                if let Some(s) = &stretches {
+                    s.remember(asr::Preview::new(engine, language.as_deref(), prompt, input.to_vec(), text.clone()));
+                }
+            }
             let text = join_heard(&heard, &text);
             if !text.is_empty() && !stop.load(Ordering::Relaxed) {
                 let _ = app.emit("dictation-live", serde_json::json!({ "takeId": take_id, "text": text }));
@@ -731,6 +752,19 @@ mod tests {
         stretches.land(48_000, Ok("Move the launch to Thursday.".into()));
         assert_eq!(settled.join().unwrap(), (48_000, "Move the launch to Thursday.".to_string()));
         assert_eq!(stretches.begin(), None, "no stretch starts after the take ended");
+    }
+
+    #[test]
+    fn closed_take_rejects_late_captions_and_keeps_one_completed_result() {
+        let stretches = Stretches::default();
+        let engine = asr::Engine::Whisper("a".into());
+        let preview = |text: &str| asr::Preview::new(&engine, None, None, vec![0.1; 1600], text.into());
+        stretches.remember(preview("ready"));
+        stretches.close();
+        stretches.remember(preview("late"));
+        let saved = stretches.take_preview().unwrap();
+        assert_eq!(saved.verified(&engine, None, None, &[0.1; 1600]).as_deref(), Some("ready"));
+        assert!(stretches.take_preview().is_none());
     }
 
     #[test]
