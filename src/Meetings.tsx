@@ -566,8 +566,8 @@ export function Meetings({ stt, llm, language, models, onModelsChanged, onActiva
           <button className="btn btn-stage-quiet" onClick={() => setShowLive(false)} title="Browse meetings while recording">
             <Icon name="back" /> Meetings
           </button>
-          <button className="btn btn-stage-outline" onClick={() => setFlagToken((n) => n + 1)} title="Flag this moment. It gets extra weight in the summary.">
-            <Icon name="flag" /> Flag <Kbd>⌘M</Kbd>
+          <button className="btn btn-stage-outline" onClick={() => setFlagToken((n) => n + 1)} title="Save this timestamp in your notes and highlight the moment at the top of the summary.">
+            <Icon name="tag" /> Tag <Kbd>⌘M</Kbd>
           </button>
           {recordControl("stage")}
         </header>

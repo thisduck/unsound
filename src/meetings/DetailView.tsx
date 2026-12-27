@@ -13,6 +13,7 @@ import {
   meetingPlainText,
   meetingSrt,
   speakerLabel,
+  taggedSegment,
   SUMMARY_TEMPLATES,
 } from "./format";
 import { meetingPeople, remoteCountHint, speakerSuggestions } from "./people";
@@ -113,13 +114,13 @@ export function DetailView(p: Props) {
     return idx;
   }, [player.atMs, segments]);
 
-  const scrollTo = (ms: number) => {
-    const seg = segments.find((s) => s.endMs >= ms) ?? segments[segments.length - 1];
+  const scrollTo = (ms: number, target?: Segment) => {
+    const seg = target ?? segments.find((s) => s.endMs >= ms) ?? segments[segments.length - 1];
     if (seg) lineRefs.current.get(seg.id ?? -1)?.scrollIntoView({ behavior: "smooth", block: "center" });
   };
-  const jump = (ms: number) => {
+  const jump = (ms: number, target?: Segment) => {
     setTab("transcript");
-    setTimeout(() => scrollTo(ms), 30);
+    setTimeout(() => scrollTo(ms, target), 30);
     if (m.hasAudio) player.play(ms);
   };
 
@@ -268,7 +269,9 @@ export function DetailView(p: Props) {
   const countHint = remoteCountHint(m);
   const people = meetingPeople(m);
   const items = m.actionItems ?? [];
-  const marks = m.marks ?? [];
+  const tags = useMemo(() => (m.marks ?? []).map((mark) => ({
+    ...mark, segment: taggedSegment(segments, mark.atMs),
+  })), [m.marks, segments]);
   const summaryText = p.liveSummary ?? m.summary;
   const visibleTasks = p.tasks.filter((t) => t.status !== "dismissed" || t.error);
   const running = p.work?.state === "finishing" || p.work?.state === "complete";
@@ -374,6 +377,22 @@ export function DetailView(p: Props) {
             </div>
           )}
         </div>
+      )}
+      {tags.length > 0 && (
+        <section className="tagged-moments" aria-label="Tagged moments">
+          <h3>Tagged moments</h3>
+          {tags.map(({ id, atMs, segment, label }) => (
+            <button
+              key={id}
+              disabled={!segment && !m.hasAudio}
+              title={m.hasAudio ? "Play from this tag" : segment ? "Show in transcript" : undefined}
+              onClick={() => jump(atMs, segment)}
+            >
+              <span className="tag-time"><Icon name="tag" size={14} />{clock(atMs)}</span>
+              <span>{label || segment?.text || "Tagged moment"}</span>
+            </button>
+          ))}
+        </section>
       )}
       <section className="summary" aria-label="Summary">
         {p.summarizing && !p.liveSummary ? (
@@ -660,11 +679,11 @@ export function DetailView(p: Props) {
       ) : (
         <div className="transcript detail-transcript">
           {segments.map((s, i) => {
-            const flagged = marks.some((mk) => mk.atMs >= s.startMs && mk.atMs < (segments[i + 1]?.startMs ?? Infinity));
+            const lineTags = tags.filter((tag) => tag.segment === s);
             const cont = i > 0 && segments[i - 1].speaker === s.speaker && correcting !== s.id;
             return (
               <div
-                className={"line" + (s.speaker === "me" ? " me" : "") + (cont ? " cont" : "") + (i === playingIdx ? " playing" : "") + (flagged ? " flagged" : "")}
+                className={"line" + (s.speaker === "me" ? " me" : "") + (cont ? " cont" : "") + (i === playingIdx ? " playing" : "") + (lineTags.length ? " tagged" : "")}
                 key={s.id ?? i}
                 ref={(el) => {
                   if (el && s.id != null) lineRefs.current.set(s.id, el);
@@ -675,9 +694,15 @@ export function DetailView(p: Props) {
                     {speakerLabel(s.speaker, m.speakerNames)}
                   </button>
                   <button className="line-time" onClick={() => jump(s.startMs)} title={m.hasAudio ? "Play from here" : undefined} disabled={!m.hasAudio}>
-                    {flagged && <Icon name="flag" />}
                     {clock(s.startMs)}
                   </button>
+                  {lineTags.map((tag) => (
+                    <button className="tag-time" key={tag.id} disabled={!m.hasAudio}
+                      title={m.hasAudio ? "Play from this tag" : "Tagged moment"}
+                      onClick={() => jump(tag.atMs, s)}>
+                      <Icon name="tag" size={13} />{clock(tag.atMs)}
+                    </button>
+                  ))}
                 </div>
                 <div className="line-body">
                   <span

@@ -290,7 +290,56 @@
   background: var(--tint);
 }
 
-.line.flagged .line-text {
+.tag-time {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  border-radius: var(--r-sm);
+  padding: 3px 7px;
+  font: 600 13px/18px var(--font-mono);
+  background: var(--hl);
+  color: var(--ink);
+}
+
+.tag-time:disabled {
+  opacity: 1;
+}
+
+.tagged-moments {
+  margin-bottom: 22px;
+  padding: 12px;
+  border-radius: var(--r);
+  background: var(--warn-tint);
+}
+
+.tagged-moments h3 {
+  margin: 0 6px 6px;
+  font-size: 14px;
+  color: var(--warn);
+}
+
+.tagged-moments button {
+  display: flex;
+  width: 100%;
+  align-items: baseline;
+  gap: 12px;
+  padding: 6px;
+  border: 0;
+  border-radius: var(--r-sm);
+  text-align: left;
+  background: transparent;
+  color: var(--ink);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.tagged-moments button:hover:not(:disabled),
+button.tag-time:hover:not(:disabled) {
+  background: var(--raised);
+}
+
+.line.tagged .line-text {
   background: var(--hl);
   border-radius: 3px;
   -webkit-box-decoration-break: clone;
@@ -341,10 +390,8 @@
   color: var(--faint);
 }
 
-.line-time svg {
-  width: 10px;
-  height: 10px;
-  color: var(--warn);
+.line .tag-time {
+  margin-top: 4px;
 }
 
 .line-time:hover:not(:disabled) {

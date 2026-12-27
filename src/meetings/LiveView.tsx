@@ -1,6 +1,7 @@
+import { listen } from "@tauri-apps/api/event";
 import { useNotesSave } from "./useNotesSave";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, clock, formatShortcut, LiveNote, Segment, Task } from "../api";
+import { api, clock, formatShortcut, LiveNote, Mark, Segment, Task } from "../api";
 import { Icon, Kbd, Segmented } from "../ui";
 import { speakerLabel } from "./format";
 import { TaskCard, mergeTask } from "./TaskCard";
@@ -20,7 +21,7 @@ interface Props {
   wakeWord: string | null;
   commandKey: string | null;
   notesThroughMs: number;
-  /// Bumped by the stage's Flag button (and ⌘M).
+  /// Bumped by the stage's Tag button (and ⌘M).
   flagToken?: number;
   onFlag?: () => void;
 }
@@ -102,14 +103,38 @@ export function LiveView(p: Props) {
     notesSave.save(text);
   };
 
-  /// Flag this moment: a mark (for the summary) and a timestamp in the notes.
-  const mark = () => {
-    const at = p.status?.positionMs ?? 0;
-    api.addMark(p.meetingId, "").catch(() => {});
+  const [tags, setTags] = useState<Mark[]>([]);
+  const [tagError, setTagError] = useState(false);
+  const remember = (saved: Mark[]) => setTags((current) => {
+    const unique = new Map([...current, ...saved].map((tag) => [tag.id, tag]));
+    return [...unique.values()].sort((a, b) => b.atMs - a.atMs);
+  });
+
+  useEffect(() => {
+    let active = true;
+    const listener = listen<{ meetingId: string; mark: Mark }>("meeting-tagged", ({ payload }) => {
+      if (active && payload.meetingId === p.meetingId) remember([payload.mark]);
+    });
+    // Restore earlier tags when returning from the meeting list.
+    api.getMeeting(p.meetingId).then((m) => {
+      if (active && m?.marks) remember(m.marks);
+    }).catch(console.error);
+    return () => {
+      active = false;
+      listener.then((unlisten) => unlisten());
+    };
+  }, [p.meetingId]);
+
+  const mark = async () => {
+    const saved = await api.addMark(p.meetingId).catch(() => null);
+    setTagError(!saved);
+    if (!saved) return;
+    remember([saved]);
+    const at = saved.atMs;
     setMode("note");
     const el = notesRef.current;
     const stamp = `[${clock(at)}] `;
-    const text = p.notes;
+    const text = el?.value ?? p.notes;
     const pos = el?.selectionStart ?? text.length;
     const before = text.slice(0, pos);
     const insert = (before && !before.endsWith("\n") ? "\n" : "") + stamp;
@@ -214,7 +239,7 @@ export function LiveView(p: Props) {
           {panel === "summary" ? (
             liveNotes.length === 0 ? (
               <p className="live-panel-empty">
-                The summary builds every few minutes as people talk. Your notes and flags shape it.
+                The summary builds every few minutes as people talk. Your notes and tags shape it.
               </p>
             ) : (
               <>
@@ -253,6 +278,14 @@ export function LiveView(p: Props) {
             <button role="tab" aria-selected={mode === "note"} onClick={() => setMode("note")}>Your notes</button>
             <button role="tab" aria-selected={mode === "ask"} onClick={() => setMode("ask")}>Ask unsound to…</button>
           </div>
+          {tagError && <div className="alert danger" role="alert">Couldn’t save this tag. Try again.</div>}
+          {tags.length > 0 && (
+            <div className="live-tags" role="status" aria-label="Tagged moments">
+              {tags.map((tag) => (
+                <span className="tag-time" key={tag.id}><Icon name="tag" size={13} />{clock(tag.atMs)}</span>
+              ))}
+            </div>
+          )}
           {mode === "note" ? (
             <>
               <textarea
@@ -261,7 +294,7 @@ export function LiveView(p: Props) {
                 aria-label="Your notes"
                 value={p.notes}
                 onChange={(e) => setNotes(e.target.value)}
-                placeholder="Type what matters. ⌘M flags this moment."
+                placeholder="Type what matters. ⌘M tags this moment."
               />
               {notesSave.error && (
                 <div className="alert danger" role="alert">

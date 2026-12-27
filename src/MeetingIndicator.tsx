@@ -1,3 +1,4 @@
+import { emit } from "@tauri-apps/api/event";
 import { PointerEvent, useEffect, useRef, useState } from "react";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { api, clock, MeetingRecordingStatus, on } from "./api";
@@ -31,7 +32,8 @@ export default function MeetingIndicator() {
   const [released, setReleased] = useState<string | null>(null);
   const [countdown, setCountdown] = useState<number>(0);
   const [autoStopEnabled, setAutoStopEnabled] = useState(true);
-  const [flagged, setFlagged] = useState(false);
+  const [tagStatus, setTagStatus] = useState("");
+  const flagged = tagStatus === "Tagged";
   const [showCaptions, setShowCaptions] = useState<boolean>(() => {
     try {
       return localStorage.getItem(CAPTIONS_KEY) === "1";
@@ -208,17 +210,15 @@ export default function MeetingIndicator() {
     };
   }, [windowHeight]);
 
-  const flag = () => {
+  const tag = async () => {
     const id = recordingId.current;
     if (!id) return;
-    api
-      .addMark(id, "")
-      .then(() => {
-        setFlagged(true);
-        window.clearTimeout(flagTimer.current);
-        flagTimer.current = window.setTimeout(() => setFlagged(false), FLAGGED_MS);
-      })
-      .catch(() => {});
+    const mark = await api.addMark(id).catch(() => null);
+    if (mark) emit("meeting-tagged", { meetingId: id, mark }).catch(console.error);
+    if (recordingId.current !== id) return;
+    setTagStatus(mark ? "Tagged" : "Tag failed");
+    window.clearTimeout(flagTimer.current);
+    flagTimer.current = window.setTimeout(() => setTagStatus(""), FLAGGED_MS);
   };
 
   const toggleCaptions = () => {
@@ -311,11 +311,11 @@ export default function MeetingIndicator() {
           onClick={onOpen}
           aria-label="Open the live recording"
         >
-          <span className={"fl-indicator-label" + (flagged ? " flagged" : "")}>{flagged ? "Flagged" : "Recording"}</span>
+          <span className={"fl-indicator-label" + (flagged ? " flagged" : "")}>{tagStatus || "Recording"}</span>
           {syncError ? <span className="fl-indicator-sync">Reconnecting…</span> : elapsed}
         </button>
         <span className="visually-hidden" role="status">
-          {flagged ? "Flagged" : ""}
+          {tagStatus}
         </span>
         <button
           className={"fl-icon-btn" + (showCaptions ? " active" : "")}
@@ -326,8 +326,8 @@ export default function MeetingIndicator() {
         >
           <Icon name="message" size={14} />
         </button>
-        <button className="fl-icon-btn" onClick={flag} aria-label="Flag this moment" title="Flag this moment">
-          <Icon name={flagged ? "check" : "flag"} size={14} />
+        <button className="fl-icon-btn" onClick={tag} aria-label="Tag this moment" title="Save this timestamp at the top of the meeting summary.">
+          <Icon name={flagged ? "check" : "tag"} size={14} />
         </button>
         <button className="btn fl-btn fl-stop" onClick={stop} disabled={stopping}>
           <span className="fl-stop-glyph" aria-hidden="true" />

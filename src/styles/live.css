@@ -273,6 +273,15 @@
   color: var(--accent);
 }
 
+.live-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 78px;
+  overflow-y: auto;
+  margin: 8px 0;
+}
+
 .live-notes {
   display: block;
   width: 100%;

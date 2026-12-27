@@ -1,4 +1,12 @@
-import type { Meeting } from "../api";
+import type { Meeting, Segment } from "../api";
+
+/// Segments are sorted by start time. A tag during a pause refers to
+/// what was just said, even when speech resumes much later.
+export function taggedSegment(segments: Segment[], atMs: number) {
+  let index = 0;
+  while (index + 1 < segments.length && segments[index + 1].startMs <= atMs) index++;
+  return segments[index];
+}
 
 /// Format a millisecond offset as m:ss (or h:mm:ss) without pulling Tauri runtime imports.
 function formatClock(ms: number): string {
