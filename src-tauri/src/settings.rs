@@ -313,5 +313,8 @@ fn migrate_assistant(mut a: AssistantSettings) -> AssistantSettings {
 
 pub fn save(app: &AppHandle, settings: &Settings) -> Result<(), String> {
     let data = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    fs::write(settings_path(app)?, data).map_err(|e| e.to_string())
+    let path = settings_path(app)?;
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut file, data.as_bytes()).map_err(|e| e.to_string())?;
+    file.persist(path).map(|_| ()).map_err(|e| e.to_string())
 }
