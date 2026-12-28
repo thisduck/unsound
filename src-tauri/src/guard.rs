@@ -8,23 +8,31 @@ enum Anchor<'a> {
     Literal(&'a str),
 }
 
-fn words(text: &str) -> impl Iterator<Item = &str> {
+fn strip_word(token: &str) -> &str {
+    let s = token.trim_end_matches(['.', ',', ':', ';', '!', '?']);
+    let s = s
+        .strip_prefix("**")
+        .and_then(|inner| inner.strip_suffix("**"))
+        .unwrap_or(s);
+    s.trim_matches(
+        &[
+            '"', '`', '“', '”', '‘', '’', '\'', '(', ')', '[', ']', '<', '>', ',', ';', '!', '?',
+            ':',
+        ][..],
+    )
+    .trim_end_matches('.')
+}
+
+fn raw_tokens(text: &str) -> impl Iterator<Item = (&str, &str)> {
     text.split(|c: char| c.is_whitespace() || matches!(c, '—' | '–'))
-        .map(|s| {
-            let s = s.trim_end_matches(['.', ',', ':', ';', '!', '?']);
-            let s = s
-                .strip_prefix("**")
-                .and_then(|inner| inner.strip_suffix("**"))
-                .unwrap_or(s);
-            s.trim_matches(
-                &[
-                    '"', '`', '“', '”', '‘', '’', '\'', '(', ')', '[', ']', '<', '>', ',', ';',
-                    '!', '?', ':',
-                ][..],
-            )
+        .filter_map(|raw| {
+            let word = strip_word(raw);
+            (!word.is_empty()).then_some((raw, word))
         })
-        .map(|s| s.trim_end_matches('.'))
-        .filter(|s| !s.is_empty())
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    raw_tokens(text).map(|(_, word)| word)
 }
 
 fn anchor(word: &str) -> Option<Anchor<'_>> {
@@ -50,9 +58,8 @@ fn anchor(word: &str) -> Option<Anchor<'_>> {
     let mixed_case = chars.any(|c| c.is_ascii_uppercase());
     let technical = word.contains(['/', '\\', '_', '@', '=', '#', '+', '%'])
         || word.contains("::")
-        || word.starts_with("--")
+        || word.starts_with('-') && word.chars().any(char::is_alphanumeric)
         || word.contains('.')
-        || word.contains('-') && word.len() > 1
         || mixed_case && word.len() > 1;
     (technical || word.chars().any(char::is_numeric)).then_some(Anchor::Literal(word))
 }
@@ -176,14 +183,103 @@ fn repaired(raw: &[&str], i: usize, cleaned: &[&str]) -> bool {
     false
 }
 
+fn ordinal_value(word: &str) -> Option<u32> {
+    let lower = word.to_ascii_lowercase();
+    let digits = lower
+        .strip_suffix("st")
+        .or_else(|| lower.strip_suffix("nd"))
+        .or_else(|| lower.strip_suffix("rd"))
+        .or_else(|| lower.strip_suffix("th"))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|n| (1..=20).contains(n))
+}
+
+fn list_marker_value(word: &str) -> Option<(u32, bool)> {
+    if let Some(n) = ordinal_value(word) {
+        return Some((n, true));
+    }
+    if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) {
+        let n = word.parse::<u32>().ok().filter(|n| (1..=20).contains(n))?;
+        return Some((n, false));
+    }
+    None
+}
+
+fn strip_markdown_list_marker(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    for bullet in ["- ", "* ", "• "] {
+        if let Some(rest) = trimmed.strip_prefix(bullet) {
+            return Some(rest);
+        }
+    }
+    let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len > 0 {
+        let rest = &trimmed[digits_len..];
+        if let Some(body) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+            return Some(body);
+        }
+    }
+    None
+}
+
+fn markdown_list_bodies(cleaned: &str) -> (usize, Vec<&str>) {
+    let mut items = 0usize;
+    let mut lines = Vec::new();
+    for line in cleaned.lines() {
+        if let Some(body) = strip_markdown_list_marker(line) {
+            items += 1;
+            lines.push(body);
+        } else {
+            lines.push(line);
+        }
+    }
+    (items, lines)
+}
+
+/// Spoken numeric or ordinal list markers ("1,", "2nd,", "number 1") that
+/// cleanup may replace with Markdown list markers ("1.", "2.", "-").
+fn spoken_list_marker(
+    source: &[(&str, &str)],
+    i: usize,
+    last_marker: Option<u32>,
+) -> Option<u32> {
+    let (raw_tok, word) = source[i];
+    let (value, is_ordinal) = list_marker_value(word)?;
+    let has_delimiter = raw_tok.ends_with([',', '.', ':', ')']);
+    let prev = i.checked_sub(1).map(|p| source[p]);
+    let after_sentence = prev.is_none_or(|(r, _)| r.ends_with(['.', ':', '!', '?']));
+    let after_boundary = after_sentence
+        || prev.is_some_and(|(r, w)| {
+            r.ends_with([',', ';', ')'])
+                || matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "and" | "then" | "also" | "number" | "item" | "point" | "step" | "option"
+                )
+        });
+    if !after_boundary {
+        return None;
+    }
+    let after_number_word = prev.is_some_and(|(_, w)| w.eq_ignore_ascii_case("number"));
+    let sequential_bare = after_sentence && (value == 1 || last_marker.is_some_and(|p| value == p + 1));
+    (is_ordinal || has_delimiter || after_number_word || sequential_bare).then_some(value)
+}
+
 /// Require the protected details in order, including repeated occurrences.
 /// Inserted list markers and other extra text don't consume a required detail.
 pub fn validate(raw: &str, cleaned: String, lowercase: bool) -> String {
     if !risky(raw) {
         return cleaned;
     }
-    let source: Vec<_> = words(raw).collect();
-    let output: Vec<_> = words(&cleaned).collect();
+    let source_raw: Vec<_> = raw_tokens(raw).collect();
+    let source: Vec<_> = source_raw.iter().map(|&(_, w)| w).collect();
+    let (list_items, list_lines) = markdown_list_bodies(&cleaned);
+    let output: Vec<_> = if list_items >= 2 {
+        list_lines.into_iter().flat_map(words).collect()
+    } else {
+        words(&cleaned).collect()
+    };
     let negatives = |tokens: &[&str]| {
         tokens
             .iter()
@@ -193,6 +289,8 @@ pub fn validate(raw: &str, cleaned: String, lowercase: bool) -> String {
     if negatives(&output) > negatives(&source) {
         return raw.to_owned();
     }
+    let mut exempted_list_markers = 0usize;
+    let mut last_list_marker = None;
     let mut remaining = output.iter();
     for (i, word) in source.iter().enumerate() {
         if let Some(expected) = anchor(word) {
@@ -204,6 +302,13 @@ pub fn validate(raw: &str, cleaned: String, lowercase: bool) -> String {
             }
             if repaired(&source, i, &output) {
                 continue;
+            }
+            if list_items >= 2 && exempted_list_markers < list_items {
+                if let Some(n) = spoken_list_marker(&source_raw, i, last_list_marker) {
+                    exempted_list_markers += 1;
+                    last_list_marker = Some(n);
+                    continue;
+                }
             }
             let folded = lowercase
                 && matches!(expected, Anchor::Literal(_))
@@ -294,5 +399,53 @@ mod tests {
         let raw = "um hello there";
         assert!(!risky(raw));
         assert_eq!(validate(raw, "Hello!".into(), false), "Hello!");
+    }
+
+    #[test]
+    fn markdown_lists_preserve_spoken_markers_and_still_protect_body_numbers() {
+        for (raw, good) in [
+            (
+                "A few issues. 1, fix the lag. 2nd, clean up the layout. C, add anti-gravity.",
+                "A few issues:\n\n1. Fix the lag.\n2. Clean up the layout.\n3. Add Antigravity.",
+            ),
+            (
+                "A few issues. 1, fix the lag. 2, clean up the layout. 3, add anti-gravity.",
+                "A few issues:\n\n- Fix the lag.\n- Clean up the layout.\n- Add Antigravity.",
+            ),
+            (
+                "1st, update the changelog. 2nd, bump the version. 3rd, tag the commit.",
+                "- Update the changelog.\n- Bump the version.\n- Tag the commit.",
+            ),
+            (
+                "Two bugs. 1, pay 2 dollars. 2, pay 3 dollars.",
+                "Two bugs:\n\n1. Pay 2 dollars.\n2. Pay 3 dollars.",
+            ),
+            (
+                "A few issues with CLI. One, when I type slash usage it hangs, and 2nd let's clean this up, and then C let's add anti-gravity.",
+                "A few issues with the CLI:\n\n1. When I type `/usage`, it hangs.\n2. Let's clean this up.\n3. Let's add Antigravity.",
+            ),
+            (
+                "A few issues. 1 fix the lag. 2 clean up the UI.",
+                "A few issues:\n\n- Fix the lag.\n- Clean up the UI.",
+            ),
+        ] {
+            assert_eq!(validate(raw, good.into(), false), good, "raw={raw}");
+        }
+
+        // Body numbers must still be protected even when list markers are present.
+        let dropped_body_num = "Two bugs. 1, pay 2 dollars. 2, pay 3 dollars.";
+        assert_eq!(
+            validate(
+                dropped_body_num,
+                "Two bugs:\n\n1. Pay dollars.\n2. Pay 3 dollars.".into(),
+                false
+            ),
+            dropped_body_num
+        );
+        let dropped_flag = "Run git push -f now.";
+        assert_eq!(
+            validate(dropped_flag, "Run git push now.".into(), false),
+            dropped_flag
+        );
     }
 }
